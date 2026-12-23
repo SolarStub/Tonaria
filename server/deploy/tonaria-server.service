@@ -1,0 +1,19 @@
+[Unit]
+Description=Tonaria UDP Room Relay Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tonaria
+Group=tonaria
+ExecStart=/usr/local/bin/tonaria-server --bind 0.0.0.0:9000
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

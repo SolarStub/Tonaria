@@ -1,0 +1,92 @@
+# PolyForm Noncommercial License 1.0.0
+
+<https://polyformproject.org/licenses/noncommercial/1.0.0>
+
+Required Notice: Copyright (c) 2026 potato2236 (https://github.com/potato2236/Tonaria)
+
+## Acceptance
+
+In order to get any license under these terms, you must agree to them as both strict obligations and conditions to all your licenses.
+
+## Copyright License
+
+The licensor grants you a copyright license for the software to do everything you might do with the software that would otherwise infringe the licensor's copyright in it for any permitted purpose. However, you may only distribute the software according to Distribution License and make changes or new works based on the software according to Changes and New Works License.
+
+## Distribution License
+
+The licensor grants you an additional copyright license to distribute copies of the software. Your license to distribute covers distributing the software with changes and new works permitted by Changes and New Works License.
+
+## Notices
+
+You must ensure that anyone who gets a copy of any part of the software from you also gets a copy of these terms or the URL for them above, as well as copies of any plain-text lines beginning with `Required Notice:` that the licensor provided with the software. For example:
+
+> Required Notice: Copyright Yoyodyne, Inc. (http://example.com)
+
+## Changes and New Works License
+
+The licensor grants you an additional copyright license to make changes and new works based on the software for any permitted purpose.
+
+## Patent License
+
+The licensor grants you a patent license for the software that covers patent claims the licensor can license, or becomes able to license, that you would infringe by using the software.
+
+## Noncommercial Purposes
+
+Any noncommercial purpose is a permitted purpose.
+
+## Personal Uses
+
+Personal use for research, experiment, and testing for the benefit of public knowledge, personal study, private entertainment, hobby projects, amateur pursuits, or religious observance, without any anticipated commercial application, is use for a permitted purpose.
+
+## Noncommercial Organizations
+
+Use by a noncommercial organization is use for a permitted purpose. "Noncommercial organization" means any:
+
+1. charitable organization,
+2. educational institution, or
+3. public agency or other entity that is not organized or operated for commercial gain and is not engaged in commercial activity.
+
+## Fair Use
+
+You may have rights under "fair use", "fair dealing", or similar provisions under copyright law. These terms do not restrict them.
+
+## No Other Rights
+
+These terms do not allow you to sublicense or transfer any license to anyone else. They do not prevent the licensor from granting licenses to anyone else. These terms do not imply any other licenses.
+
+## Patent Defense
+
+If you or your affiliate file, formally initiate, or maintain any patent suit or other patent enforcement action against the licensor or anyone else for patent infringement relating to the software, your patent license from the licensor under these terms ends automatically. If you or your affiliate assert any patent claim in response to patent litigation against you, or as a counterclaim in patent litigation, your patent license from the licensor under these terms ends as of the date you file or assert the claim.
+
+## Violations
+
+All your licenses under these terms end automatically if you breach any of them, strictly or conditionally. However, if you cure the breach within 30 days after discovering it, your licenses are reinstated retroactively unless the licensor terminates them expressly. Regardless of cure, your licenses end permanently if the licensor notifies you of a breach and you do not cure it within 30 days after the notice, or if you breach these terms again after being notified of a previous breach. If your licenses end, you must stop all use of the software and distribution of its copies.
+
+## No Liability
+
+***As far as the law allows, the software comes as is, without any warranty or condition, and the licensor will not be liable to you for any damages arising out of these terms or the use or nature of the software, under any kind of legal claim.***
+
+## Definitions
+
+- **"The licensor"** is the person or entity offering these terms.
+- **"You"** is the individual or entity exercising rights under these terms.
+- **"The software"** is the software the licensor has made available under these terms, including any portion of it.
+- **"Use"** means anything you do with the software that would require permission under applicable copyright or patent law, other than creating it.
+- **"Changes and new works"** means anything that would be a derivative work under copyright law or an improvement under patent law.
+- **"Distribute"** means providing copies of the software to anyone else, including by transmission over a network.
+
+---
+
+## Additional Grant (Video Content Creators & Streamers)
+
+In addition to the rights granted under the PolyForm Noncommercial License 1.0.0 above, potato2236 explicitly grants the following permission:
+
+1. **Video Content Creators & Streamers:** You may freely use Tonaria to record, stream, showcase, review, teach, or collaborate on video and streaming platforms (including YouTube, Twitch, Bilibili, Boosty, Patreon, and similar services), **even when your channel or content is monetized** (via ads, sponsorships, channel memberships, or viewer donations), without purchasing a commercial license. This permission does not authorize reselling, rebranding, or redistributing Tonaria itself as a commercial product or service.
+
+## Brand & Trademark Notice
+
+The **Tonaria** name, logo, and canonical icon assets (`assets/brand/`, `client/assets/`) are **not** licensed for free rebranding alongside the source code. Public forks or modified distributions must use a distinct name and icon unless expressly authorized by potato2236.
+
+## Commercial Licensing
+
+For commercial use outside the permitted purposes and Additional Grant above, separate commercial licenses are available from potato2236 via <https://github.com/potato2236/Tonaria>.

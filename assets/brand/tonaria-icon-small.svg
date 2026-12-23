@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Rounded squircle silhouette: strictly transparent outside -->
+    <clipPath id="squircle">
+      <rect x="0" y="0" width="512" height="512" rx="116" ry="116"/>
+    </clipPath>
+
+    <filter id="wave-shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#1A1530" flood-opacity="0.18"/>
+    </filter>
+    <filter id="cursor-shadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="4" dy="10" stdDeviation="10" flood-color="#17132B" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#squircle)">
+    <!-- Bottom layer: pure white canvas -->
+    <rect x="0" y="0" width="512" height="512" fill="#FFFFFF"/>
+
+    <!-- Top layer: iris-purple accent with smooth rising liquid-membrane wave -->
+    <path d="M -20,-20 L 532,-20 L 532,204 C 446,276 370,294 282,266 C 188,236 112,246 -20,324 Z"
+          fill="#5E4B9E"
+          filter="url(#wave-shadow)"/>
+
+    <!-- Simplified small-size pair (16/24 px): slightly bolder silhouettes, no top outlined cursors -->
+    <g transform="translate(166, 250) rotate(50)" filter="url(#cursor-shadow)">
+      <path d="M 0,-130 L 96,48 L 32,28 L 32,126 L -32,126 L -32,28 L -96,48 Z"
+            fill="#19B5CC"/>
+    </g>
+
+    <g transform="translate(334, 318) rotate(36)" filter="url(#cursor-shadow)">
+      <path d="M 0,-134 L 98,50 L 33,29 L 33,128 L -33,128 L -33,29 L -98,50 Z"
+            fill="#F26D3D"/>
+    </g>
+  </g>
+</svg>
