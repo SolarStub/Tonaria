@@ -1752,6 +1752,86 @@ impl OverlayRenderer for DCompRenderer {
                     }
                 }
             }
+            // Bottom-right overlay toast notification (e.g. update download progress).
+            if let Some(toast) = &scene.toast {
+                if toast.origin == self.origin && !toast.text.is_empty() {
+                    if let Some(tb) = self.text_pixels(&toast.text, (0.94, 0.96, 1.0)) {
+                        let pad_x = 14.0f32;
+                        let pad_y = 10.0f32;
+                        let bar_h = if toast.progress.is_some() { 5.0 } else { 0.0 };
+                        let bar_gap = if toast.progress.is_some() { 8.0 } else { 0.0 };
+                        let min_w = if toast.progress.is_some() {
+                            220.0f32
+                        } else {
+                            160.0f32
+                        };
+                        let box_w = (tb.width as f32 + pad_x * 2.0).max(min_w);
+                        let box_h = tb.height as f32 + pad_y * 2.0 + bar_gap + bar_h;
+                        let x1 = (self.width as f32 - 18.0).max(box_w + 8.0);
+                        let y1 = (self.height as f32 - 62.0).max(box_h + 8.0);
+                        let x0 = x1 - box_w;
+                        let y0 = y1 - box_h;
+                        let rect = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                            left: x0,
+                            top: y0,
+                            right: x1,
+                            bottom: y1,
+                        };
+                        let brush_ref: ID2D1Brush = brush.cast()?;
+                        brush.SetColor(&D2D1_COLOR_F {
+                            r: 0.05,
+                            g: 0.06,
+                            b: 0.10,
+                            a: 0.82,
+                        });
+                        rt.FillRectangle(&rect, &brush_ref);
+                        brush.SetColor(&D2D1_COLOR_F {
+                            r: toast.accent.0,
+                            g: toast.accent.1,
+                            b: toast.accent.2,
+                            a: 0.55,
+                        });
+                        rt.DrawRectangle(&rect, &brush_ref, 1.0, None);
+                        draw_text_pixels(&rt, &tb, x0 + pad_x, y0 + pad_y)?;
+                        if let Some(progress) = toast.progress {
+                            let p = progress.clamp(0.0, 1.0);
+                            let track_x0 = x0 + pad_x;
+                            let track_x1 = x1 - pad_x;
+                            let track_y0 = y0 + pad_y + tb.height as f32 + bar_gap;
+                            let track_y1 = track_y0 + bar_h;
+                            let track = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                left: track_x0,
+                                top: track_y0,
+                                right: track_x1,
+                                bottom: track_y1,
+                            };
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 1.0,
+                                a: 0.14,
+                            });
+                            rt.FillRectangle(&track, &brush_ref);
+                            let fill_w = (track_x1 - track_x0) * p;
+                            if fill_w > 0.5 {
+                                let fill = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                    left: track_x0,
+                                    top: track_y0,
+                                    right: track_x0 + fill_w,
+                                    bottom: track_y1,
+                                };
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: toast.accent.0,
+                                    g: toast.accent.1,
+                                    b: toast.accent.2,
+                                    a: 0.95,
+                                });
+                                rt.FillRectangle(&fill, &brush_ref);
+                            }
+                        }
+                    }
+                }
+            }
         }
         unsafe {
             self.surface

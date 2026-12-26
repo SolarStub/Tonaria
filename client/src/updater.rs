@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
@@ -33,6 +35,101 @@ pub static RESTART_FOR_UPDATE: AtomicBool = AtomicBool::new(false);
 /// Prevents overlapping background update checks.
 static CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+/// Auto-dismiss durations (ms) for transient toast outcomes.
+const UP_TO_DATE_TOAST_MS: u64 = 3_000;
+const ERROR_TOAST_MS: u64 = 4_000;
+
+/// Background updater status rendered as a compact bottom-right overlay toast.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpdateUiState {
+    Checking,
+    Downloading {
+        version: String,
+        /// `0.0..=1.0` when `Content-Length` is known, or `None` if unknown.
+        progress: Option<f32>,
+    },
+    Installing {
+        version: String,
+    },
+    UpToDate,
+    Error,
+}
+
+/// Formatted toast snapshot ready for `SceneToast`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToastView {
+    pub text: String,
+    pub progress: Option<f32>,
+    pub accent: (f32, f32, f32),
+}
+
+struct ToastSlot {
+    state: UpdateUiState,
+    updated_at: Instant,
+}
+
+static TOAST_STATE: Mutex<Option<ToastSlot>> = Mutex::new(None);
+
+fn set_toast(state: Option<UpdateUiState>) {
+    if let Ok(mut guard) = TOAST_STATE.lock() {
+        *guard = state.map(|s| ToastSlot {
+            state: s,
+            updated_at: Instant::now(),
+        });
+    }
+}
+
+/// Pure formatting + auto-dismiss check for [`UpdateUiState`].
+pub fn format_toast(state: &UpdateUiState, age_ms: u64) -> Option<ToastView> {
+    match state {
+        UpdateUiState::Checking => Some(ToastView {
+            text: "Проверка обновлений…".to_string(),
+            progress: None,
+            accent: (0.76, 0.88, 1.0),
+        }),
+        UpdateUiState::Downloading { version, progress } => {
+            let pct = progress
+                .map(|p| format!(" {}%", (p.clamp(0.0, 1.0) * 100.0).round() as u32))
+                .unwrap_or_default();
+            Some(ToastView {
+                text: format!("Загрузка {version}…{pct}"),
+                progress: Some(progress.unwrap_or(0.0).clamp(0.0, 1.0)),
+                accent: (0.45, 0.85, 1.0),
+            })
+        }
+        UpdateUiState::Installing { version } => Some(ToastView {
+            text: format!("Установка {version}…"),
+            progress: Some(1.0),
+            accent: (0.55, 0.96, 0.72),
+        }),
+        UpdateUiState::UpToDate => (age_ms < UP_TO_DATE_TOAST_MS).then(|| ToastView {
+            text: "У вас последняя версия".to_string(),
+            progress: None,
+            accent: (0.55, 0.96, 0.72),
+        }),
+        UpdateUiState::Error => (age_ms < ERROR_TOAST_MS).then(|| ToastView {
+            text: "Не удалось проверить обновления".to_string(),
+            progress: None,
+            accent: (1.0, 0.62, 0.45),
+        }),
+    }
+}
+
+/// Snapshot the currently visible update toast (returns `None` when idle or
+/// after a transient toast expires).
+pub fn active_toast() -> Option<ToastView> {
+    let mut guard = TOAST_STATE.lock().ok()?;
+    let slot = guard.as_ref()?;
+    let age_ms = slot.updated_at.elapsed().as_millis() as u64;
+    match format_toast(&slot.state, age_ms) {
+        Some(view) => Some(view),
+        None => {
+            *guard = None;
+            None
+        }
+    }
+}
+
 /// Parsed `latest.json` release manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateManifest {
@@ -55,17 +152,39 @@ pub fn cleanup_old_exe() {
 }
 
 /// Spawn a non-blocking background check (and apply if a newer version exists).
-pub fn spawn_check(channel: UpdateChannel) {
+/// When `manual` is `true` (user clicked "Проверить обновления"), progress and
+/// up-to-date/error outcomes are surfaced as a bottom-right overlay toast;
+/// startup checks (`manual == false`) stay silent unless an update downloads.
+pub fn spawn_check(channel: UpdateChannel, manual: bool) {
     if CHECK_IN_FLIGHT.swap(true, Ordering::AcqRel) {
         return;
     }
+    if manual {
+        set_toast(Some(UpdateUiState::Checking));
+    }
     std::thread::spawn(move || {
-        let _ = check_and_apply(channel);
+        match check_and_apply(channel) {
+            Ok(true) => {} // RESTART_FOR_UPDATE set; keep Installing toast until exit
+            Ok(false) => {
+                if manual {
+                    set_toast(Some(UpdateUiState::UpToDate));
+                } else {
+                    set_toast(None);
+                }
+            }
+            Err(_) => {
+                if manual {
+                    set_toast(Some(UpdateUiState::Error));
+                } else {
+                    set_toast(None);
+                }
+            }
+        }
         CHECK_IN_FLIGHT.store(false, Ordering::Release);
     });
 }
 
-fn check_and_apply(channel: UpdateChannel) -> Result<(), String> {
+fn check_and_apply(channel: UpdateChannel) -> Result<bool, String> {
     let manifest_url = match channel {
         UpdateChannel::Stable => STABLE_MANIFEST_URL.to_string(),
         UpdateChannel::Beta => {
@@ -83,15 +202,30 @@ fn check_and_apply(channel: UpdateChannel) -> Result<(), String> {
     let manifest = parse_manifest(manifest_text)?;
 
     if !is_newer_version(CURRENT_VERSION, &manifest.version) {
-        return Ok(());
+        return Ok(false);
     }
 
-    let exe_bytes = crate::win::http::https_get(&manifest.url, MAX_EXE_BYTES)?;
+    let ver = manifest.version.clone();
+    set_toast(Some(UpdateUiState::Downloading {
+        version: ver.clone(),
+        progress: Some(0.0),
+    }));
+    let exe_bytes =
+        crate::win::http::https_get_with_progress(&manifest.url, MAX_EXE_BYTES, |got, total| {
+            let progress = total.map(|t| (got as f32 / t.max(1) as f32).clamp(0.0, 1.0));
+            set_toast(Some(UpdateUiState::Downloading {
+                version: ver.clone(),
+                progress,
+            }));
+        })?;
+    set_toast(Some(UpdateUiState::Installing {
+        version: manifest.version.clone(),
+    }));
     let current_exe =
         std::env::current_exe().map_err(|err| format!("resolve current exe: {err}"))?;
     apply_downloaded_exe(&current_exe, &exe_bytes, &manifest.sha256)?;
     RESTART_FOR_UPDATE.store(true, Ordering::Release);
-    Ok(())
+    Ok(true)
 }
 
 /// Compute lowercase hex SHA-256 digest of `bytes`.
@@ -356,5 +490,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_toast_renders_progress_and_auto_dismisses_transient_outcomes() {
+        let dl = format_toast(
+            &UpdateUiState::Downloading {
+                version: "0.1.1-beta.2".into(),
+                progress: Some(0.42),
+            },
+            500,
+        )
+        .expect("downloading toast");
+        assert!(dl.text.contains("0.1.1-beta.2"));
+        assert!(dl.text.contains("42%"));
+        assert_eq!(dl.progress, Some(0.42));
+
+        let inst = format_toast(
+            &UpdateUiState::Installing {
+                version: "0.1.1-beta.2".into(),
+            },
+            0,
+        )
+        .expect("installing toast");
+        assert_eq!(inst.progress, Some(1.0));
+
+        assert!(format_toast(&UpdateUiState::UpToDate, 1000).is_some());
+        assert!(format_toast(&UpdateUiState::UpToDate, UP_TO_DATE_TOAST_MS).is_none());
+        assert!(format_toast(&UpdateUiState::Error, 1000).is_some());
+        assert!(format_toast(&UpdateUiState::Error, ERROR_TOAST_MS).is_none());
     }
 }

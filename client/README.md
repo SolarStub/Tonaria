@@ -205,7 +205,9 @@ telemetry is compiled out of release builds.
   over `config.toml`.
 - `src/updater.rs` — background self-updater for `SolarStub/Tonaria` GitHub
   Releases (`stable`/`beta` channels, `latest.json`, SHA-256 verification,
-  atomic `.old.exe`/`.new.exe` swap + restart, silent offline degradation).
+  streaming download progress + bottom-right overlay toast, atomic
+  `.old.exe`/`.new.exe` swap + immediate restart, silent offline degradation
+  on startup).
 - `installer/tonaria.iss` — per-user Inno Setup installer (`TonariaSetup.exe`,
   no UAC, installs to `%LOCALAPPDATA%\SolarStub\Tonaria` with Start Menu
   shortcut and Windows Apps uninstall entry).

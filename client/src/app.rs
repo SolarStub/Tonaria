@@ -34,7 +34,7 @@ use crate::offscreen;
 use crate::render::dcomp::{GpuContext, CULL_MARGIN};
 use crate::render::{
     Scene, SceneBall, SceneCursor, SceneDroplet, SceneFlash, SceneIndicator, SceneNetStatsHud,
-    SceneRipple, SceneSegment, SceneSpark,
+    SceneRipple, SceneSegment, SceneSpark, SceneToast,
 };
 use crate::sparks;
 use crate::toy::Ball;
@@ -995,6 +995,8 @@ pub struct App {
     net_stats_last_refresh_ms: u64,
     /// Cached formatted HUD lines (zero work when HUD is hidden).
     net_stats_cached_lines: Vec<(String, (f32, f32, f32))>,
+    /// Last rendered bottom-right updater toast (drives change + clear frames).
+    last_toast: Option<SceneToast>,
     #[cfg(feature = "dev")]
     fake: Option<FakePeerSim>,
     /// Dev sandbox (`--sandbox`): the virtual 4:3 neighbor debug stand.
@@ -1185,6 +1187,7 @@ impl App {
             net_stats_visible: false,
             net_stats_last_refresh_ms: 0,
             net_stats_cached_lines: Vec::new(),
+            last_toast: None,
             #[cfg(feature = "dev")]
             fake,
             #[cfg(feature = "dev")]
@@ -1494,7 +1497,7 @@ impl App {
             }
         }
         if crate::win::tray::CHECK_UPDATE_DIRTY.swap(false, Ordering::Relaxed) {
-            crate::updater::spawn_check(self.config.channel);
+            crate::updater::spawn_check(self.config.channel, true);
         }
         if crate::win::tray::NET_STATS_DIRTY.swap(false, Ordering::Relaxed) {
             self.net_stats_visible = !self.net_stats_visible;
@@ -2365,6 +2368,23 @@ impl App {
                 });
             }
         }
+        // Bottom-right overlay toast for updater progress/status.
+        let current_toast = crate::updater::active_toast().and_then(|view| {
+            primary_rect(&self.monitors).map(|p| SceneToast {
+                origin: (p.left, p.top),
+                text: view.text,
+                progress: view.progress,
+                accent: view.accent,
+            })
+        });
+        if current_toast != self.last_toast {
+            if self.last_toast.is_some() && current_toast.is_none() {
+                self.overlay_had_content.fill(true);
+            }
+            self.last_toast = current_toast.clone();
+            moved = true;
+        }
+        scene.toast = current_toast;
         // Slot churn (PeerLeave or stale removal): one frame so the
         // removed cursor's last pixels get cleared.
         if self.slots_dirty {
@@ -3679,7 +3699,11 @@ impl App {
                 || scene
                     .net_stats_hud
                     .as_ref()
-                    .is_some_and(|h| h.origin == (monitor.left, monitor.top));
+                    .is_some_and(|h| h.origin == (monitor.left, monitor.top))
+                || scene
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| t.origin == (monitor.left, monitor.top));
             // Dev sandbox: the frame, bot, or projection marker touching this
             // monitor keeps it rendering (the projection line can span both
             // monitors: each overlay draws its clipped portion).

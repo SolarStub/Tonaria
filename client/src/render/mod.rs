@@ -194,6 +194,17 @@ pub struct SceneNetStatsHud {
     pub lines: Vec<(String, (f32, f32, f32))>,
 }
 
+/// Bottom-right overlay toast notification (e.g. updater check/download progress).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneToast {
+    /// Target monitor origin (primary monitor top-left in virtual pixels).
+    pub origin: (i32, i32),
+    pub text: String,
+    /// Optional progress bar fill (`0.0..=1.0`).
+    pub progress: Option<f32>,
+    pub accent: (f32, f32, f32),
+}
+
 /// Everything the overlays draw for one frame.
 #[derive(Debug, Clone, Default)]
 pub struct Scene {
@@ -211,6 +222,8 @@ pub struct Scene {
     pub capture_active: bool,
     /// Opt-in per-peer network stats mini-HUD (top-left of primary, todo 004).
     pub net_stats_hud: Option<SceneNetStatsHud>,
+    /// Bottom-right update notification toast (with optional download progress bar).
+    pub toast: Option<SceneToast>,
     /// Off-screen peer indicators (production peers + dev sandbox).
     pub indicators: Vec<SceneIndicator>,
     /// Membrane rupture ripples (peer viewport exit/enter + dev sandbox).
