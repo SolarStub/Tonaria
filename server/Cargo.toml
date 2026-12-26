@@ -1,0 +1,12 @@
+[package]
+name = "tonaria-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tonaria UDP room relay server (tokio, single socket, on-demand rooms)"
+publish = false
+
+[dependencies]
+tonaria-protocol = { path = "../protocol" }
+tokio = { version = "1", features = ["rt", "macros", "net", "time"] }

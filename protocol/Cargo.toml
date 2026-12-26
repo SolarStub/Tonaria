@@ -1,0 +1,12 @@
+[package]
+name = "tonaria-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tonaria wire protocol: frame codec, types, coordinate normalization (pure shared contract)"
+publish = false
+
+[dependencies]
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
