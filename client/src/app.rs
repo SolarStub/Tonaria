@@ -305,13 +305,13 @@ fn update_peer_game_flags_if_accepted(
 /// render on our nearest outer wall. Knocks beyond this came from a peer's
 /// extra off-screen monitor and are suppressed (issue 009).
 const PEER_KNOCK_MAX_OUT_PX: f32 = 24.0;
-/// Select the receiver outer-wall segment for a peer `KNOCK` (issue 009):
+/// Select the receiver membrane segment for a peer `KNOCK` (issues 007 + 009):
 /// - Suppresses knocks when the peer is currently off-screen (`Some(false)`).
-/// - Snaps strictly to outer walls (`!seg.seam`) and suppresses knocks whose
-///   spatial position lies farther than [`PEER_KNOCK_MAX_OUT_PX`] from any
-///   receiver outer wall (covering both off-screen peer monitors AND knocks
-///   from narrower/single-monitor peers that land on a receiver's interior or
-///   internal seam).
+/// - Snaps to the nearest membrane segment (outer wall OR internal monitor
+///   seam) within [`PEER_KNOCK_MAX_OUT_PX`]: if a single-monitor peer knocks
+///   their own outer wall where the dual-monitor receiver has an internal
+///   transition, the knock visibly lands on that seam; distant off-screen
+///   monitor walls and interior hits remain suppressed.
 ///
 /// Pure + unit-tested.
 fn select_peer_knock_segment(
@@ -323,9 +323,9 @@ fn select_peer_knock_segment(
     if peer_inside == Some(false) {
         return None;
     }
-    let (segment, outer_dist) =
-        membrane::nearest_outer_segment(membrane, px.round() as i32, py.round() as i32)?;
-    (outer_dist <= PEER_KNOCK_MAX_OUT_PX).then_some(segment)
+    let (segment, dist) =
+        membrane::nearest_segment(membrane, px.round() as i32, py.round() as i32)?;
+    (dist <= PEER_KNOCK_MAX_OUT_PX).then_some(segment)
 }
 
 /// Fallback knock-flash color before the own session id is known.
@@ -2729,9 +2729,9 @@ impl App {
                     seq,
                 } => {
                     // Reliable/duplicate frame: dedup by (session, seq) like
-                    // AFK. Map spatially and place strictly on an outer wall
-                    // (never an internal seam), suppressing knocks from
-                    // off-screen peers / distant walls (issue 009).
+                    // AFK. Map spatially and place on the nearest membrane
+                    // segment (outer wall or internal seam), suppressing
+                    // knocks from off-screen peers / distant walls (007+009).
                     if !self.dedup.check_and_insert(session, seq) {
                         continue;
                     }
@@ -3318,7 +3318,21 @@ impl App {
         // Sparks: gated + scaled by the SAME intensity (user spec round 9 —
         // light touches spawn none); fan strictly inside the screen around
         // the inward normal; seeded per impact (deterministic replay).
-        let toward = virtual_center(&self.monitors);
+        // For internal-seam knocks (a peer knocking their own wall that maps
+        // onto our monitor junction), bias the normal toward the primary
+        // monitor center so sparks fan into the shared screen.
+        let toward = if self.membrane[segment].seam {
+            primary_rect(&self.monitors)
+                .map(|r| {
+                    (
+                        (r.left + r.right) as f32 / 2.0,
+                        (r.top + r.bottom) as f32 / 2.0,
+                    )
+                })
+                .unwrap_or_else(|| virtual_center(&self.monitors))
+        } else {
+            virtual_center(&self.monitors)
+        };
         let normal = membrane::inward_normal(&self.membrane[segment], toward);
         let mut rng = sparks::Rng::new(
             now_ms.wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -3801,7 +3815,7 @@ mod resume_tests {
     }
 
     #[test]
-    fn peer_knock_suppresses_seam_interior_and_offscreen_strikes() {
+    fn peer_knock_accepts_shared_seam_and_suppresses_interior_or_offscreen() {
         use super::select_peer_knock_segment;
         use crate::membrane;
         let dual = membrane::build(&[
@@ -3819,8 +3833,10 @@ mod resume_tests {
             },
         ]);
         // Single-monitor peer knocks its right wall (1920, 540), which is an
-        // internal seam on the dual-monitor receiver -> > 24 px from outer walls -> suppressed.
-        assert!(select_peer_knock_segment(&dual, 1920.0, 540.0, Some(true)).is_none());
+        // internal seam on the dual-monitor receiver -> accepted on that seam.
+        let seam_seg =
+            select_peer_knock_segment(&dual, 1920.0, 540.0, Some(true)).expect("seam knock");
+        assert!(dual[seam_seg].seam);
         // Narrower 4:3 peer knocks (1440, 540) inside receiver interior -> suppressed.
         assert!(select_peer_knock_segment(&dual, 1440.0, 540.0, Some(true)).is_none());
         // Distant off-screen monitor knock -> suppressed.
