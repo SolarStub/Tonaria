@@ -78,7 +78,7 @@ fn set_text(hwnd: HWND, text: &str) {
 
 /// Open the compact Tonaria room/nick dialog and block until the user creates
 /// a room, joins via invite, or cancels. Returns `Some(updated_config)` on
-/// confirmation (already persisted to `%APPDATA%\Tonaria\config.toml`).
+/// confirmation (already persisted to `%LOCALAPPDATA%\SolarStub\Tonaria\config.toml`).
 pub fn show_room_dialog(initial: &AppConfig) -> Option<AppConfig> {
     unsafe {
         let hmodule = GetModuleHandleW(None).ok()?;
@@ -416,6 +416,7 @@ fn handle_create(hwnd: HWND, state: &mut DialogState) {
         room: room_str,
         secret: encode_hex(&secret_bytes),
         channel: state.initial.channel,
+        relay_only: state.initial.relay_only,
     };
     if save(&cfg).is_err() {
         set_text(state.err_label, "Не удалось сохранить config.toml.");
@@ -456,6 +457,7 @@ fn handle_join(hwnd: HWND, state: &mut DialogState) {
         room: room_str,
         secret: encode_hex(&invite.secret),
         channel: state.initial.channel,
+        relay_only: state.initial.relay_only,
     };
     if save(&cfg).is_err() {
         set_text(state.err_label, "Не удалось сохранить config.toml.");

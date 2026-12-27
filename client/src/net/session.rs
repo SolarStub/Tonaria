@@ -5,7 +5,10 @@
 use std::collections::{HashMap, VecDeque};
 
 use tonaria_protocol::normalize::{fixed_to_rel, norm_to_px, px_to_norm, rel_to_fixed};
-use tonaria_protocol::PeerInfo;
+use tonaria_protocol::types::MAX_LAYOUT_MONITORS;
+use tonaria_protocol::{PeerInfo, SpatialRect};
+
+use crate::membrane::Rect;
 
 /// Dedup ring capacity (MASTER_PLAN: 64 entries).
 pub const DEDUP_CAPACITY: usize = 64;
@@ -113,6 +116,83 @@ pub fn map_peer_spatial(
     (px, py)
 }
 
+/// Encode local monitor spans into wire [`SpatialRect`]s relative to the local
+/// primary monitor (capped at [`MAX_LAYOUT_MONITORS`], always preserving the
+/// primary monitor even when >8 monitors exist; skips degenerate spans). Pure.
+pub fn encode_local_layout(spans: &[MonitorSpan]) -> Vec<SpatialRect> {
+    let Some(primary) = primary_span(spans).filter(|s| s.height > 0 && s.width > 0) else {
+        return Vec::new();
+    };
+    let to_rect = |span: &MonitorSpan| -> Option<SpatialRect> {
+        if span.width == 0 || span.height == 0 {
+            return None;
+        }
+        let right_px = span.left.saturating_add(span.width as i32);
+        let bottom_px = span.top.saturating_add(span.height as i32);
+        let (left, top) = spatial_relative(&primary, span.left, span.top);
+        let (right, bottom) = spatial_relative(&primary, right_px, bottom_px);
+        (right > left && bottom > top).then_some(SpatialRect {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    };
+    let mut out = Vec::new();
+    // Emit primary first so capping at MAX_LAYOUT_MONITORS never drops it
+    // (even when `win::monitors::enumerate` places primary last).
+    if let Some(p_rect) = to_rect(&primary) {
+        out.push(p_rect);
+    }
+    let mut skipped_primary = false;
+    for span in spans {
+        if out.len() >= MAX_LAYOUT_MONITORS {
+            break;
+        }
+        if !skipped_primary
+            && span.left == primary.left
+            && span.top == primary.top
+            && span.width == primary.width
+            && span.height == primary.height
+            && span.primary == primary.primary
+        {
+            skipped_primary = true;
+            continue;
+        }
+        if let Some(rect) = to_rect(span) {
+            out.push(rect);
+        }
+    }
+    out
+}
+
+/// Reconstruct a peer's spatial [`SpatialRect`] layout onto the receiver's
+/// virtual-screen physical pixel coordinates (anchored to the receiver's
+/// primary monitor origin and height). Pure.
+pub fn map_peer_layout(spans: &[MonitorSpan], rects: &[SpatialRect]) -> Vec<Rect> {
+    let Some(primary) = primary_span(spans).filter(|s| s.height > 0) else {
+        return Vec::new();
+    };
+    let h = primary.height as f32;
+    let ox = primary.left as f32;
+    let oy = primary.top as f32;
+    rects
+        .iter()
+        .filter_map(|r| {
+            let left = (ox + fixed_to_rel(r.left) * h).round() as i32;
+            let top = (oy + fixed_to_rel(r.top) * h).round() as i32;
+            let right = (ox + fixed_to_rel(r.right) * h).round() as i32;
+            let bottom = (oy + fixed_to_rel(r.bottom) * h).round() as i32;
+            (right > left && bottom > top).then_some(Rect {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        })
+        .collect()
+}
+
 /// Map a peer's monitor-local normalized position onto the receiver's
 /// virtual screen.
 ///
@@ -178,6 +258,13 @@ impl DedupRing {
             self.seen.pop_front();
         }
         true
+    }
+
+    /// Forget all seen pairs for a single `session` (peer join/leave/stale
+    /// removal: the server reuses session ids and a rejoined peer restarts
+    /// seq at 1, so stale entries would permanently drop its one-shot LAYOUT).
+    pub fn forget(&mut self, session: u16) {
+        self.seen.retain(|&(s, _)| s != session);
     }
 
     /// Forget all seen pairs (sleep/resume resync: post-resume frames must
@@ -346,6 +433,18 @@ mod tests {
     }
 
     #[test]
+    fn dedup_forget_drops_only_target_session() {
+        let mut ring = DedupRing::new();
+        assert!(ring.check_and_insert(2, 1));
+        assert!(ring.check_and_insert(3, 1));
+        assert!(!ring.check_and_insert(2, 1));
+        ring.forget(2);
+        // Reused session 2 restarts at seq=1 and is accepted; session 3 is unaffected.
+        assert!(ring.check_and_insert(2, 1));
+        assert!(!ring.check_and_insert(3, 1));
+    }
+
+    #[test]
     fn spatial_round_trip_preserves_aspect_and_cardinal_direction() {
         // Sender: 4:3 primary (1280x960) with a secondary monitor on the LEFT.
         let sender_primary = primary(0, 0, 1280, 960);
@@ -398,5 +497,44 @@ mod tests {
         let (px, py) = map_peer_spatial(&shifted, 0, 0, 0, rx, ry);
         assert!((px - (-960.0)).abs() <= 1.0, "px={px}");
         assert!((py - 340.0).abs() <= 1.0, "py={py}");
+    }
+
+    #[test]
+    fn encode_and_map_peer_layout_preserves_multi_monitor_geometry() {
+        // Sender: 1080p primary + left secondary monitor.
+        let sender = [primary(0, 0, 1920, 1080), span(-1920, 0, 1920, 1080)];
+        let wire = encode_local_layout(&sender);
+        assert_eq!(wire.len(), 2);
+
+        // Receiver: 1440p single monitor (2560x1440).
+        let receiver = [primary(0, 0, 2560, 1440)];
+        let mapped = map_peer_layout(&receiver, &wire);
+        assert_eq!(mapped.len(), 2);
+        // Primary maps onto receiver's 2560x1440 (within 1 px fixed-point rounding).
+        assert_eq!(mapped[0].left, 0);
+        assert_eq!(mapped[0].top, 0);
+        assert!((mapped[0].right - 2560).abs() <= 2, "r={}", mapped[0].right);
+        assert_eq!(mapped[0].bottom, 1440);
+        // Sender's left monitor maps to negative X on receiver.
+        assert!(mapped[1].left < -2500);
+        assert_eq!(mapped[1].right, 0);
+        assert_eq!(mapped[1].top, 0);
+        assert_eq!(mapped[1].bottom, 1440);
+    }
+
+    #[test]
+    fn encode_local_layout_caps_monitors_preserves_primary_and_skips_degenerate() {
+        // Primary placed LAST (mirrors win::monitors::enumerate sort order):
+        // capping at MAX_LAYOUT_MONITORS must still preserve the primary rect.
+        let mut many: Vec<MonitorSpan> = (1..=10).map(|i| span(i * 1920, 0, 1920, 1080)).collect();
+        many.insert(1, span(0, 0, 0, 1080)); // degenerate
+        many.push(primary(0, 0, 1920, 1080));
+        let wire = encode_local_layout(&many);
+        assert_eq!(wire.len(), MAX_LAYOUT_MONITORS);
+        assert_eq!(wire[0].left, 0);
+        assert_eq!(wire[0].top, 0);
+        assert_eq!(wire[0].bottom, 2048);
+        assert!(encode_local_layout(&[]).is_empty());
+        assert!(map_peer_layout(&[], &wire).is_empty());
     }
 }

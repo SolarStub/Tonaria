@@ -3,9 +3,11 @@
 //! Byte-level spec: `PROTOCOL.md` at the workspace root.
 
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::types::{
-    msg_type, PeerInfo, HEADER_SIZE, MAX_ROOM_PEERS, NICK_MAX_LEN, PROTOCOL_VERSION, ROOM_CODE_LEN,
+    msg_type, PeerInfo, SpatialRect, HEADER_SIZE, MAX_ACTIVITY_DATA_LEN, MAX_LAYOUT_MONITORS,
+    MAX_ROOM_PEERS, NICK_MAX_LEN, PROTOCOL_VERSION, ROOM_CODE_LEN,
 };
 
 /// Errors produced while decoding (or encoding) a frame.
@@ -27,6 +29,12 @@ pub enum ProtocolError {
     InvalidUtf8,
     /// Roster exceeds `MAX_ROOM_PEERS`.
     PeerOverflow,
+    /// LAYOUT frame has zero monitors, exceeds `MAX_LAYOUT_MONITORS`, or contains a degenerate rect.
+    InvalidLayout,
+    /// Socket address payload has an unknown address family tag (expected 4 or 6).
+    InvalidAddressType(u8),
+    /// ACTIVITY payload exceeds `MAX_ACTIVITY_DATA_LEN`.
+    ActivityDataTooLong { len: usize },
     /// AEAD sealing failed (contract violation; unreachable with a valid key).
     Aead,
 }
@@ -44,6 +52,11 @@ impl fmt::Display for ProtocolError {
             Self::NickTooLong { len } => write!(f, "nick too long: {len} bytes"),
             Self::InvalidUtf8 => write!(f, "nick is not valid UTF-8"),
             Self::PeerOverflow => write!(f, "roster exceeds room peer limit"),
+            Self::InvalidLayout => write!(f, "invalid monitor layout payload"),
+            Self::InvalidAddressType(t) => write!(f, "invalid socket address type {t}"),
+            Self::ActivityDataTooLong { len } => {
+                write!(f, "activity data too long: {len} bytes")
+            }
             Self::Aead => write!(f, "AEAD sealing failed"),
         }
     }
@@ -128,17 +141,23 @@ pub enum Frame {
     StrokeEnd,
     /// Graceful leave.
     Bye,
-    /// Knock on the membrane at a normalized point with impulse strength.
+    /// Knock on the membrane at a normalized point + signed fixed-point
+    /// spatial coordinates (`rel_x`, `rel_y`, scale 2048 = 1.0 primary height)
+    /// with impulse strength.
     Knock {
         monitor_idx: u8,
         x: u16,
         y: u16,
         impulse: u8,
+        rel_x: i16,
+        rel_y: i16,
     },
-    /// Room toy event (stage 5): push / grab / release of a shared toy.
-    /// `(monitor_idx, x, y)` locate the event (normalized inside the monitor);
-    /// `ix`/`iy` are push impulse components (`TOY_KIND_PUSH` only, scaled by
-    /// `TOY_IMPULSE_SCALE`).
+    /// Room toy event (stage 5): push / grab / release / state snapshot of a
+    /// shared toy. `(monitor_idx, x, y)` locate the event (normalized inside
+    /// the monitor); `ix`/`iy` are push impulse components (`TOY_KIND_PUSH`
+    /// only, scaled by `TOY_IMPULSE_SCALE`); `rel_x`/`rel_y` carry spatial
+    /// position (`REL_SCALE`) and `vx`/`vy` spatial velocity (`VEL_SCALE`,
+    /// 17 B payload LE).
     ToyEvent {
         kind: u8,
         toy: u8,
@@ -147,6 +166,38 @@ pub enum Frame {
         y: u16,
         ix: i8,
         iy: i8,
+        rel_x: i16,
+        rel_y: i16,
+        vx: i16,
+        vy: i16,
+    },
+    /// Sender monitor layout in signed fixed-point spatial coordinates
+    /// (1..=`MAX_LAYOUT_MONITORS` non-degenerate rects).
+    Layout { rects: Vec<SpatialRect> },
+    /// Server -> client: observed external UDP endpoint of a room peer (P2P signaling).
+    PeerEndpoint { session: u16, addr: SocketAddr },
+    /// Client -> server -> client: optional local/LAN UDP candidate (AEAD-sealed).
+    P2pCandidate { addr: SocketAddr },
+    /// Authenticated RTT + direct hole-punch probe (`direct`: 1 = P2P, 0 = relay).
+    Ping {
+        target_session: u16,
+        ping_id: u32,
+        direct: u8,
+    },
+    /// Authenticated RTT + direct hole-punch reply (`direct`: 1 = P2P, 0 = relay).
+    Pong {
+        target_session: u16,
+        ping_id: u32,
+        direct: u8,
+    },
+    /// Room activity lifecycle / state / input frame (`kind` = `ACTIVITY_*`,
+    /// `op` = `ACT_*`, `match_id`, and up to `MAX_ACTIVITY_DATA_LEN` bytes of
+    /// activity-specific payload).
+    Activity {
+        kind: u8,
+        op: u8,
+        match_id: u16,
+        data: Vec<u8>,
     },
     /// Room roster snapshot.
     Joined { peers: Vec<PeerInfo> },
@@ -173,6 +224,12 @@ impl Frame {
             Self::Bye => msg_type::BYE,
             Self::Knock { .. } => msg_type::KNOCK,
             Self::ToyEvent { .. } => msg_type::TOY_EVENT,
+            Self::Layout { .. } => msg_type::LAYOUT,
+            Self::PeerEndpoint { .. } => msg_type::PEER_ENDPOINT,
+            Self::P2pCandidate { .. } => msg_type::P2P_CANDIDATE,
+            Self::Ping { .. } => msg_type::PING,
+            Self::Pong { .. } => msg_type::PONG,
+            Self::Activity { .. } => msg_type::ACTIVITY,
             Self::Joined { .. } => msg_type::JOINED,
             Self::PeerJoin { .. } => msg_type::PEER_JOIN,
             Self::PeerLeave { .. } => msg_type::PEER_LEAVE,
@@ -224,11 +281,15 @@ impl Frame {
                 x,
                 y,
                 impulse,
+                rel_x,
+                rel_y,
             } => {
                 out.push(*monitor_idx);
                 out.extend_from_slice(&x.to_le_bytes());
                 out.extend_from_slice(&y.to_le_bytes());
                 out.push(*impulse);
+                out.extend_from_slice(&rel_x.to_le_bytes());
+                out.extend_from_slice(&rel_y.to_le_bytes());
             }
             Self::ToyEvent {
                 kind,
@@ -238,6 +299,10 @@ impl Frame {
                 y,
                 ix,
                 iy,
+                rel_x,
+                rel_y,
+                vx,
+                vy,
             } => {
                 out.push(*kind);
                 out.push(*toy);
@@ -246,6 +311,63 @@ impl Frame {
                 out.extend_from_slice(&y.to_le_bytes());
                 out.push(*ix as u8);
                 out.push(*iy as u8);
+                out.extend_from_slice(&rel_x.to_le_bytes());
+                out.extend_from_slice(&rel_y.to_le_bytes());
+                out.extend_from_slice(&vx.to_le_bytes());
+                out.extend_from_slice(&vy.to_le_bytes());
+            }
+            Self::Layout { rects } => {
+                if rects.is_empty() || rects.len() > MAX_LAYOUT_MONITORS {
+                    return Err(ProtocolError::InvalidLayout);
+                }
+                for rect in rects {
+                    if rect.right <= rect.left || rect.bottom <= rect.top {
+                        return Err(ProtocolError::InvalidLayout);
+                    }
+                }
+                out.push(rects.len() as u8);
+                for rect in rects {
+                    out.extend_from_slice(&rect.left.to_le_bytes());
+                    out.extend_from_slice(&rect.top.to_le_bytes());
+                    out.extend_from_slice(&rect.right.to_le_bytes());
+                    out.extend_from_slice(&rect.bottom.to_le_bytes());
+                }
+            }
+            Self::PeerEndpoint { session, addr } => {
+                out.extend_from_slice(&session.to_le_bytes());
+                push_socket_addr(out, *addr);
+            }
+            Self::P2pCandidate { addr } => {
+                push_socket_addr(out, *addr);
+            }
+            Self::Ping {
+                target_session,
+                ping_id,
+                direct,
+            }
+            | Self::Pong {
+                target_session,
+                ping_id,
+                direct,
+            } => {
+                out.extend_from_slice(&target_session.to_le_bytes());
+                out.extend_from_slice(&ping_id.to_le_bytes());
+                out.push(*direct);
+            }
+            Self::Activity {
+                kind,
+                op,
+                match_id,
+                data,
+            } => {
+                if data.len() > MAX_ACTIVITY_DATA_LEN {
+                    return Err(ProtocolError::ActivityDataTooLong { len: data.len() });
+                }
+                out.push(*kind);
+                out.push(*op);
+                out.extend_from_slice(&match_id.to_le_bytes());
+                out.push(data.len() as u8);
+                out.extend_from_slice(data);
             }
             Self::Joined { peers } => {
                 if peers.len() > MAX_ROOM_PEERS {
@@ -342,6 +464,8 @@ impl Frame {
                     x: reader.u16()?,
                     y: reader.u16()?,
                     impulse: reader.u8()?,
+                    rel_x: reader.i16()?,
+                    rel_y: reader.i16()?,
                 };
                 reader.finish()?;
                 Ok(frame)
@@ -355,9 +479,80 @@ impl Frame {
                     y: reader.u16()?,
                     ix: reader.u8()? as i8,
                     iy: reader.u8()? as i8,
+                    rel_x: reader.i16()?,
+                    rel_y: reader.i16()?,
+                    vx: reader.i16()?,
+                    vy: reader.i16()?,
                 };
                 reader.finish()?;
                 Ok(frame)
+            }
+            msg_type::LAYOUT => {
+                let count = reader.u8()? as usize;
+                if count == 0 || count > MAX_LAYOUT_MONITORS {
+                    return Err(ProtocolError::InvalidLayout);
+                }
+                let mut rects = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let rect = SpatialRect {
+                        left: reader.i16()?,
+                        top: reader.i16()?,
+                        right: reader.i16()?,
+                        bottom: reader.i16()?,
+                    };
+                    if rect.right <= rect.left || rect.bottom <= rect.top {
+                        return Err(ProtocolError::InvalidLayout);
+                    }
+                    rects.push(rect);
+                }
+                reader.finish()?;
+                Ok(Self::Layout { rects })
+            }
+            msg_type::PEER_ENDPOINT => {
+                let session = reader.u16()?;
+                let addr = read_socket_addr(&mut reader)?;
+                reader.finish()?;
+                Ok(Self::PeerEndpoint { session, addr })
+            }
+            msg_type::P2P_CANDIDATE => {
+                let addr = read_socket_addr(&mut reader)?;
+                reader.finish()?;
+                Ok(Self::P2pCandidate { addr })
+            }
+            msg_type::PING => {
+                let frame = Self::Ping {
+                    target_session: reader.u16()?,
+                    ping_id: reader.u32()?,
+                    direct: reader.u8()?,
+                };
+                reader.finish()?;
+                Ok(frame)
+            }
+            msg_type::PONG => {
+                let frame = Self::Pong {
+                    target_session: reader.u16()?,
+                    ping_id: reader.u32()?,
+                    direct: reader.u8()?,
+                };
+                reader.finish()?;
+                Ok(frame)
+            }
+            msg_type::ACTIVITY => {
+                let kind = reader.u8()?;
+                let op = reader.u8()?;
+                let match_id = reader.u16()?;
+                let len = reader.u8()? as usize;
+                if len > MAX_ACTIVITY_DATA_LEN {
+                    return Err(ProtocolError::ActivityDataTooLong { len });
+                }
+                let data = reader.take(len)?.to_vec();
+                reader.finish()?;
+                Ok(Self::Activity {
+                    kind,
+                    op,
+                    match_id,
+                    data,
+                })
             }
             msg_type::JOINED => {
                 let count = reader.u8()?;
@@ -446,6 +641,39 @@ fn read_nick(reader: &mut Reader<'_>) -> Result<String, ProtocolError> {
     String::from_utf8(bytes.to_vec()).map_err(|_| ProtocolError::InvalidUtf8)
 }
 
+fn push_socket_addr(out: &mut Vec<u8>, addr: SocketAddr) {
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            out.push(4);
+            out.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            out.push(6);
+            out.extend_from_slice(&ip.octets());
+        }
+    }
+    out.extend_from_slice(&addr.port().to_le_bytes());
+}
+
+fn read_socket_addr(reader: &mut Reader<'_>) -> Result<SocketAddr, ProtocolError> {
+    let ip = match reader.u8()? {
+        4 => {
+            let b: [u8; 4] = reader.take(4)?.try_into().expect("take(4) returns 4 bytes");
+            IpAddr::V4(Ipv4Addr::from(b))
+        }
+        6 => {
+            let b: [u8; 16] = reader
+                .take(16)?
+                .try_into()
+                .expect("take(16) returns 16 bytes");
+            IpAddr::V6(Ipv6Addr::from(b))
+        }
+        other => return Err(ProtocolError::InvalidAddressType(other)),
+    };
+    let port = reader.u16()?;
+    Ok(SocketAddr::new(ip, port))
+}
+
 /// Bounds-checked little-endian reader over a payload slice.
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -470,6 +698,11 @@ impl<'a> Reader<'a> {
     fn i16(&mut self) -> Result<i16, ProtocolError> {
         let bytes = self.take(2)?;
         Ok(i16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn u32(&mut self) -> Result<u32, ProtocolError> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], ProtocolError> {
@@ -582,10 +815,33 @@ mod tests {
                 x: 100,
                 y: 200,
                 impulse: 50,
+                rel_x: -1024,
+                rel_y: 2048,
             },
             1,
             15,
             16,
+        );
+        round_trip(
+            Frame::Layout {
+                rects: vec![
+                    SpatialRect {
+                        left: 0,
+                        top: 0,
+                        right: 3641,
+                        bottom: 2048,
+                    },
+                    SpatialRect {
+                        left: -3641,
+                        top: -512,
+                        right: 0,
+                        bottom: 1536,
+                    },
+                ],
+            },
+            1,
+            23,
+            24,
         );
         round_trip(
             Frame::ToyEvent {
@@ -596,27 +852,126 @@ mod tests {
                 y: 400,
                 ix: -5,
                 iy: 12,
+                rel_x: 1024,
+                rel_y: -512,
+                vx: 384,
+                vy: -256,
             },
             1,
             20,
             21,
         );
-        // Impulse extremes survive the round trip (i8 sign preservation).
+        // Impulse and spatial extremes survive the round trip (sign preservation).
         round_trip(
             Frame::ToyEvent {
-                kind: TOY_KIND_PUSH,
+                kind: crate::types::TOY_KIND_STATE,
                 toy: TOY_BALL,
                 monitor_idx: 0,
                 x: 0,
                 y: 0,
                 ix: i8::MIN,
                 iy: i8::MAX,
+                rel_x: i16::MIN,
+                rel_y: i16::MAX,
+                vx: i16::MIN,
+                vy: i16::MAX,
             },
             1,
             21,
             22,
         );
         assert_eq!(TOY_IMPULSE_SCALE, 16);
+        round_trip(
+            Frame::PeerEndpoint {
+                session: 3,
+                addr: "203.0.113.7:54321".parse().unwrap(),
+            },
+            0,
+            25,
+            26,
+        );
+        round_trip(
+            Frame::P2pCandidate {
+                addr: "[2001:db8::1]:40000".parse().unwrap(),
+            },
+            1,
+            26,
+            27,
+        );
+        round_trip(
+            Frame::Ping {
+                target_session: 2,
+                ping_id: 0xDEAD_BEEF,
+                direct: 1,
+            },
+            1,
+            27,
+            28,
+        );
+        round_trip(
+            Frame::Pong {
+                target_session: 1,
+                ping_id: 0xDEAD_BEEF,
+                direct: 0,
+            },
+            2,
+            28,
+            29,
+        );
+        round_trip(
+            Frame::Activity {
+                kind: crate::types::ACTIVITY_PING_PONG,
+                op: crate::types::ACT_STATE,
+                match_id: 42,
+                data: vec![1, 2, 3, 4, 5],
+            },
+            1,
+            29,
+            30,
+        );
+        // Oversized activity payload must fail both encode and decode.
+        let mut oversized_out = Vec::new();
+        assert_eq!(
+            Frame::Activity {
+                kind: crate::types::ACTIVITY_PING_PONG,
+                op: crate::types::ACT_STATE,
+                match_id: 1,
+                data: vec![0u8; MAX_ACTIVITY_DATA_LEN + 1],
+            }
+            .encode_payload(&mut oversized_out),
+            Err(ProtocolError::ActivityDataTooLong {
+                len: MAX_ACTIVITY_DATA_LEN + 1
+            })
+        );
+        assert_eq!(
+            Frame::decode(
+                msg_type::ACTIVITY,
+                &[1, 4, 1, 0, (MAX_ACTIVITY_DATA_LEN + 1) as u8]
+            ),
+            Err(ProtocolError::ActivityDataTooLong {
+                len: MAX_ACTIVITY_DATA_LEN + 1
+            })
+        );
+        // Truncated ACTIVITY fails decode.
+        assert_eq!(
+            Frame::decode(msg_type::ACTIVITY, &[1, 4, 1, 0, 5, 9, 9]),
+            Err(ProtocolError::TruncatedPayload)
+        );
+        // Trailing byte after ACTIVITY payload fails decode.
+        assert_eq!(
+            Frame::decode(msg_type::ACTIVITY, &[1, 4, 1, 0, 2, 9, 9, 0xFF]),
+            Err(ProtocolError::TrailingBytes(1))
+        );
+        // Invalid address family tag must fail cleanly.
+        assert_eq!(
+            Frame::decode(msg_type::P2P_CANDIDATE, &[9, 1, 2, 3, 4, 0, 80]),
+            Err(ProtocolError::InvalidAddressType(9))
+        );
+        // Truncated PING fails decode.
+        assert_eq!(
+            Frame::decode(msg_type::PING, &[1, 0, 2, 0, 0, 0]),
+            Err(ProtocolError::TruncatedPayload)
+        );
         round_trip(
             Frame::Joined {
                 peers: vec![
@@ -746,7 +1101,7 @@ mod tests {
         hello.push(24); // nick_len, but no nick bytes follow
         assert_eq!(decode_frame(&hello), Err(ProtocolError::TruncatedPayload));
 
-        // TOY_EVENT needs 9 payload bytes; one missing fails the decode.
+        // TOY_EVENT needs 17 payload bytes; one missing (or legacy 9 B) fails the decode.
         let mut bytes = encode_frame(
             &Frame::ToyEvent {
                 kind: TOY_KIND_PUSH,
@@ -756,13 +1111,21 @@ mod tests {
                 y: 2,
                 ix: 0,
                 iy: 0,
+                rel_x: 0,
+                rel_y: 0,
+                vx: 0,
+                vy: 0,
             },
             0,
             0,
             0,
         )
         .expect("encode");
+        assert_eq!(bytes.len(), HEADER_SIZE + 17);
         bytes.truncate(bytes.len() - 1);
+        assert_eq!(decode_frame(&bytes), Err(ProtocolError::TruncatedPayload));
+        // Legacy 9-byte TOY_EVENT payload is rejected.
+        bytes.truncate(HEADER_SIZE + 9);
         assert_eq!(decode_frame(&bytes), Err(ProtocolError::TruncatedPayload));
     }
 
@@ -820,5 +1183,134 @@ mod tests {
     fn reject_empty_hello_room_code() {
         let frame = vec![1, msg_type::HELLO, 0, 0, 0, 0, 0, 0];
         assert_eq!(decode_frame(&frame), Err(ProtocolError::TruncatedPayload));
+    }
+
+    #[test]
+    fn layout_validation_and_bounds() {
+        // Max monitors (8) round-trips cleanly.
+        let full: Vec<SpatialRect> = (0..MAX_LAYOUT_MONITORS as i16)
+            .map(|i| SpatialRect {
+                left: i * 1000,
+                top: 0,
+                right: (i + 1) * 1000,
+                bottom: 2048,
+            })
+            .collect();
+        round_trip(Frame::Layout { rects: full }, 2, 1, 100);
+
+        // Empty layout rejected on encode and decode.
+        assert_eq!(
+            Frame::Layout { rects: vec![] }.encode_payload(&mut Vec::new()),
+            Err(ProtocolError::InvalidLayout)
+        );
+        let empty_raw = vec![1, msg_type::LAYOUT, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(decode_frame(&empty_raw), Err(ProtocolError::InvalidLayout));
+
+        // Overflow (> MAX_LAYOUT_MONITORS) rejected on encode and decode.
+        let overflow = vec![
+            SpatialRect {
+                left: 0,
+                top: 0,
+                right: 100,
+                bottom: 100,
+            };
+            MAX_LAYOUT_MONITORS + 1
+        ];
+        assert_eq!(
+            Frame::Layout { rects: overflow }.encode_payload(&mut Vec::new()),
+            Err(ProtocolError::InvalidLayout)
+        );
+        let overflow_raw = vec![
+            1,
+            msg_type::LAYOUT,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            (MAX_LAYOUT_MONITORS + 1) as u8,
+        ];
+        assert_eq!(
+            decode_frame(&overflow_raw),
+            Err(ProtocolError::InvalidLayout)
+        );
+
+        // Degenerate rect (right <= left or bottom <= top) rejected on encode and decode.
+        let bad_x = SpatialRect {
+            left: 100,
+            top: 0,
+            right: 100,
+            bottom: 2048,
+        };
+        assert_eq!(
+            Frame::Layout { rects: vec![bad_x] }.encode_payload(&mut Vec::new()),
+            Err(ProtocolError::InvalidLayout)
+        );
+        let mut bad_y_raw = vec![1, msg_type::LAYOUT, 0, 0, 0, 0, 0, 0, 1];
+        bad_y_raw.extend_from_slice(&0i16.to_le_bytes());
+        bad_y_raw.extend_from_slice(&500i16.to_le_bytes());
+        bad_y_raw.extend_from_slice(&1000i16.to_le_bytes());
+        bad_y_raw.extend_from_slice(&400i16.to_le_bytes());
+        assert_eq!(decode_frame(&bad_y_raw), Err(ProtocolError::InvalidLayout));
+
+        // Truncated layout and trailing bytes rejected.
+        let mut valid = encode_frame(
+            &Frame::Layout {
+                rects: vec![SpatialRect {
+                    left: 0,
+                    top: 0,
+                    right: 3641,
+                    bottom: 2048,
+                }],
+            },
+            1,
+            1,
+            0,
+        )
+        .expect("encode");
+        assert_eq!(valid.len(), HEADER_SIZE + 9);
+        let mut trailing = valid.clone();
+        trailing.push(0xAA);
+        assert_eq!(
+            decode_frame(&trailing),
+            Err(ProtocolError::TrailingBytes(1))
+        );
+        valid.truncate(valid.len() - 1);
+        assert_eq!(decode_frame(&valid), Err(ProtocolError::TruncatedPayload));
+    }
+
+    #[test]
+    fn knock_spatial_payload_size_and_truncation() {
+        let mut bytes = encode_frame(
+            &Frame::Knock {
+                monitor_idx: 0,
+                x: 1,
+                y: 2,
+                impulse: 128,
+                rel_x: -2048,
+                rel_y: 2048,
+            },
+            1,
+            1,
+            0,
+        )
+        .expect("encode");
+        assert_eq!(bytes.len(), HEADER_SIZE + 10);
+        let mut trailing = bytes.clone();
+        trailing.push(0xAA);
+        assert_eq!(
+            decode_frame(&trailing),
+            Err(ProtocolError::TrailingBytes(1))
+        );
+        bytes.truncate(bytes.len() - 1);
+        assert_eq!(decode_frame(&bytes), Err(ProtocolError::TruncatedPayload));
+
+        // Legacy 6-byte KNOCK payload (missing rel_x/rel_y) is rejected.
+        let legacy_knock = vec![1, msg_type::KNOCK, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 50];
+        assert_eq!(
+            decode_frame(&legacy_knock),
+            Err(ProtocolError::TruncatedPayload)
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! Persistent user configuration (`%APPDATA%\Tonaria\config.toml`) and
+//! Persistent user configuration (`%LOCALAPPDATA%\SolarStub\Tonaria\config.toml`) and
 //! invite-string codec (`tonaria://<host:port>/<ROOM>/<hex-secret>`).
 //!
 //! Pure logic + safe file I/O (no WinAPI); unit-tested. Machine contract
@@ -11,8 +11,11 @@ use tonaria_protocol::types::{NICK_MAX_LEN, ROOM_CODE_LEN};
 
 use crate::net::{validate_server_addr, NetConfig};
 
-/// Default Tonaria relay server address (DNS-only A record, UDP 9000).
+/// Default Tonaria stable relay server address (DNS-only A record, UDP 9000).
 pub const DEFAULT_SERVER: &str = "tonaria.fluffyboy.online:9000";
+
+/// Default Tonaria beta relay server address (isolated beta instance, UDP 9001).
+pub const DEFAULT_BETA_SERVER: &str = "tonaria.fluffyboy.online:9001";
 
 /// Invite URI scheme.
 pub const INVITE_SCHEME: &str = "tonaria://";
@@ -40,9 +43,17 @@ impl UpdateChannel {
             Self::Stable
         }
     }
+
+    /// Default relay server endpoint for this release channel.
+    pub fn default_server(self) -> &'static str {
+        match self {
+            Self::Stable => DEFAULT_SERVER,
+            Self::Beta => DEFAULT_BETA_SERVER,
+        }
+    }
 }
 
-/// User configuration stored in `%APPDATA%\Tonaria\config.toml`.
+/// User configuration stored in `%LOCALAPPDATA%\SolarStub\Tonaria\config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     pub nick: String,
@@ -50,6 +61,8 @@ pub struct AppConfig {
     pub room: String,
     pub secret: String,
     pub channel: UpdateChannel,
+    /// Force relay-only transport (disables direct P2P UDP, todo 005).
+    pub relay_only: bool,
 }
 
 impl Default for AppConfig {
@@ -60,11 +73,31 @@ impl Default for AppConfig {
             room: String::new(),
             secret: String::new(),
             channel: UpdateChannel::Stable,
+            relay_only: false,
         }
     }
 }
 
 impl AppConfig {
+    /// Switch the update channel. When `server` points to one of the built-in
+    /// Tonaria relay endpoints, switch it to the new channel's default port
+    /// (`9000 <-> 9001`) and return `true` so the caller can reconnect.
+    /// Custom self-hosted server addresses are left untouched.
+    pub fn set_channel(&mut self, next: UpdateChannel) -> bool {
+        self.channel = next;
+        let trimmed = self.server.trim();
+        let is_builtin = trimmed.eq_ignore_ascii_case(DEFAULT_SERVER)
+            || trimmed.eq_ignore_ascii_case(DEFAULT_BETA_SERVER);
+        if is_builtin {
+            let target = next.default_server();
+            if !trimmed.eq_ignore_ascii_case(target) {
+                self.server = target.to_string();
+                return true;
+            }
+        }
+        false
+    }
+
     /// True when nick, server, room, and secret are all present and valid.
     pub fn to_net_config(&self) -> Option<NetConfig> {
         let nick = self.nick.trim();
@@ -87,6 +120,7 @@ impl AppConfig {
             room,
             nick: nick.to_string(),
             room_secret,
+            relay_only: self.relay_only,
         })
     }
 
@@ -191,12 +225,14 @@ pub fn serialize_toml(cfg: &AppConfig) -> String {
          server = \"{}\"\n\
          room = \"{}\"\n\
          secret = \"{}\"\n\
-         channel = \"{}\"\n",
+         channel = \"{}\"\n\
+         relay_only = {}\n",
         escape_toml(&cfg.nick),
         escape_toml(&cfg.server),
         escape_toml(&cfg.room),
         escape_toml(&cfg.secret),
         cfg.channel.as_str(),
+        cfg.relay_only,
     )
 }
 
@@ -204,6 +240,7 @@ pub fn serialize_toml(cfg: &AppConfig) -> String {
 /// comments are ignored; missing keys fall back to defaults.
 pub fn parse_toml(raw: &str) -> AppConfig {
     let mut cfg = AppConfig::default();
+    let mut has_server = false;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -219,13 +256,18 @@ pub fn parse_toml(raw: &str) -> AppConfig {
             "server" => {
                 if !val.is_empty() {
                     cfg.server = val;
+                    has_server = true;
                 }
             }
             "room" => cfg.room = val.to_ascii_uppercase(),
             "secret" => cfg.secret = val,
             "channel" => cfg.channel = UpdateChannel::parse(&val),
+            "relay_only" => cfg.relay_only = val.trim().eq_ignore_ascii_case("true"),
             _ => {}
         }
+    }
+    if !has_server {
+        cfg.server = cfg.channel.default_server().to_string();
     }
     cfg
 }
@@ -273,17 +315,21 @@ fn unquote_toml(raw: &str) -> String {
     out
 }
 
-/// Resolve the user config directory (`%APPDATA%\Tonaria`).
+/// Resolve the user config directory (`%LOCALAPPDATA%\SolarStub\Tonaria`).
 pub fn config_dir() -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    if appdata.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(appdata).join("Tonaria"))
+    config_dir_from_base(std::env::var_os("LOCALAPPDATA").as_deref())
 }
 
-/// Load config from `%APPDATA%\Tonaria\config.toml`, returning defaults when
-/// absent or unreadable.
+fn config_dir_from_base(local_appdata: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let base = local_appdata?;
+    if base.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(base).join("SolarStub").join("Tonaria"))
+}
+
+/// Load config from `%LOCALAPPDATA%\SolarStub\Tonaria\config.toml`, returning
+/// defaults when absent or unreadable.
 pub fn load() -> AppConfig {
     let Some(dir) = config_dir() else {
         return AppConfig::default();
@@ -291,9 +337,10 @@ pub fn load() -> AppConfig {
     load_from(&dir, "config.toml").unwrap_or_default()
 }
 
-/// Save config to `%APPDATA%\Tonaria\config.toml` with path-traversal guard.
+/// Save config to `%LOCALAPPDATA%\SolarStub\Tonaria\config.toml` with
+/// path-traversal guard.
 pub fn save(cfg: &AppConfig) -> Result<(), String> {
-    let dir = config_dir().ok_or("APPDATA environment variable is not set")?;
+    let dir = config_dir().ok_or("LOCALAPPDATA environment variable is not set")?;
     save_to(&dir, "config.toml", cfg)
 }
 
@@ -343,6 +390,7 @@ mod tests {
             room: "AB12CD".to_string(),
             secret: "aa".repeat(32),
             channel: UpdateChannel::Beta,
+            relay_only: true,
         };
         let encoded = serialize_toml(&cfg);
         let decoded = parse_toml(&encoded);
@@ -416,6 +464,7 @@ mod tests {
             room: "XYZ789".to_string(),
             secret: "11".repeat(32),
             channel: UpdateChannel::Stable,
+            relay_only: false,
         };
         assert!(save_to(&tmp, "../escape.toml", &cfg).is_err());
         assert!(load_from(&tmp, "../escape.toml").is_none());
@@ -425,5 +474,64 @@ mod tests {
         assert_eq!(loaded, cfg);
         assert!(loaded.to_net_config().is_some());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn channel_switch_updates_builtin_server_only() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.server, DEFAULT_SERVER);
+        assert_eq!(cfg.channel, UpdateChannel::Stable);
+
+        // Built-in stable -> beta switches port 9000 -> 9001.
+        assert!(cfg.set_channel(UpdateChannel::Beta));
+        assert_eq!(cfg.channel, UpdateChannel::Beta);
+        assert_eq!(cfg.server, DEFAULT_BETA_SERVER);
+
+        // Idempotent beta -> beta does not trigger reconnect.
+        assert!(!cfg.set_channel(UpdateChannel::Beta));
+        assert_eq!(cfg.server, DEFAULT_BETA_SERVER);
+
+        // Built-in beta -> stable switches port 9001 -> 9000.
+        assert!(cfg.set_channel(UpdateChannel::Stable));
+        assert_eq!(cfg.channel, UpdateChannel::Stable);
+        assert_eq!(cfg.server, DEFAULT_SERVER);
+
+        // Case-insensitive and trimmed built-in server is still recognized.
+        cfg.server = "  TONARIA.FLUFFYBOY.ONLINE:9000 ".to_string();
+        assert!(cfg.set_channel(UpdateChannel::Beta));
+        assert_eq!(cfg.server, DEFAULT_BETA_SERVER);
+
+        // Custom self-hosted server is preserved across channel switches.
+        cfg.server = "198.51.100.5:9000".to_string();
+        assert!(!cfg.set_channel(UpdateChannel::Stable));
+        assert_eq!(cfg.server, "198.51.100.5:9000");
+        assert!(!cfg.set_channel(UpdateChannel::Beta));
+        assert_eq!(cfg.server, "198.51.100.5:9000");
+    }
+
+    #[test]
+    fn config_dir_resolves_under_solarstub_tonaria() {
+        let resolved = config_dir_from_base(Some(std::ffi::OsStr::new("local_base")))
+            .expect("valid base resolves");
+        assert_eq!(
+            resolved,
+            PathBuf::from("local_base")
+                .join("SolarStub")
+                .join("Tonaria")
+        );
+        assert!(config_dir_from_base(Some(std::ffi::OsStr::new(""))).is_none());
+        assert!(config_dir_from_base(None).is_none());
+    }
+
+    #[test]
+    fn toml_beta_without_server_uses_beta_default() {
+        let cfg = parse_toml("nick = \"Tester\"\nchannel = \"beta\"\n");
+        assert_eq!(cfg.channel, UpdateChannel::Beta);
+        assert_eq!(cfg.server, DEFAULT_BETA_SERVER);
+
+        // Explicit server in config.toml is never overridden by channel.
+        let explicit = parse_toml("channel = \"beta\"\nserver = \"198.51.100.5:9000\"\n");
+        assert_eq!(explicit.channel, UpdateChannel::Beta);
+        assert_eq!(explicit.server, "198.51.100.5:9000");
     }
 }

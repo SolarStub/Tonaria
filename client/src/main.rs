@@ -9,16 +9,22 @@
 // No console window in release builds; debug builds keep it for diagnostics.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod activity;
 mod afk;
 mod app;
+mod billiards;
 mod color;
 mod config;
 mod error;
 #[cfg(feature = "dev")]
 mod fakepeers;
+mod game;
 mod interp;
 mod membrane;
 mod net;
+#[cfg(feature = "dev")]
+mod netdebug;
+mod netstats;
 mod offscreen;
 mod render;
 #[cfg(feature = "dev")]
@@ -72,10 +78,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let _tray = win::tray::create(&app.status_label(), app.beta_channel());
-    // Non-blocking background update check on startup (quiet when offline).
+    let _tray = win::tray::create(&app.status_label(), app.beta_channel(), app.relay_only());
+    // Non-blocking background update check on startup (quiet when offline or up-to-date).
     if std::env::var_os("TONARIA_NO_UPDATE").is_none() {
-        updater::spawn_check(app.update_channel());
+        updater::spawn_check(app.update_channel(), false);
     }
 
     // Wait-based render loop: drain messages, tick when the frame deadline
@@ -108,6 +114,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            if win::tray::QUIT_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                return Ok(());
             }
             let now = app::monotonic_ms();
             if updater::RESTART_FOR_UPDATE.swap(false, std::sync::atomic::Ordering::AcqRel) {

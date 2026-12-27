@@ -24,18 +24,21 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tonaria_protocol::aead::{self, EpochTracker, FrameSealer, KEY_LEN};
-use tonaria_protocol::types::{AFK_ASLEEP, HEADER_SIZE, TOY_KIND_PUSH};
-use tonaria_protocol::{decode_frame, encode_frame, Frame, Header};
+use tonaria_protocol::types::{AFK_ASLEEP, HEADER_SIZE};
+use tonaria_protocol::{decode_frame, encode_frame, Frame, Header, SpatialRect};
 
 use crate::error::OverlayError;
 
+use super::p2p::{accept_packet_source, P2pRouter, ProbeAction};
 use super::reconnect::{refusal_retryable, Backoff, REFUSAL_MAX_RETRIES};
 use super::{NetCommand, NetConfig, NetEvent};
 
 /// Heartbeat interval (5 s per PROTOCOL.md; beats NAT timeouts).
 const HB_INTERVAL_MS: u64 = 5_000;
-/// Receive/poll granularity.
-const POLL_MS: u64 = 5;
+/// Receive/poll granularity (2 ms: low added latency while idle CPU stays ~0%).
+const POLL_MS: u64 = 2;
+/// Maximum datagrams drained per transport iteration before yielding to sends/HB.
+const MAX_RECV_BURST: usize = 128;
 
 /// Reliable-duplicate delay (ms, PROTOCOL.md "Reliability"): a reliable
 /// member frame (AFK now; WAVE/STROKE/KNOCK later) is sent immediately and
@@ -70,7 +73,7 @@ fn resolve_server(server: &str) -> io::Result<SocketAddr> {
     Ok(addrs.find(|a| a.is_ipv4()).unwrap_or(first))
 }
 
-fn bind_and_connect(server: &str) -> io::Result<UdpSocket> {
+fn bind_socket(server: &str) -> io::Result<(UdpSocket, SocketAddr)> {
     let resolved = resolve_server(server)?;
     let bind_addr = if resolved.is_ipv4() {
         "0.0.0.0:0"
@@ -78,15 +81,36 @@ fn bind_and_connect(server: &str) -> io::Result<UdpSocket> {
         "[::]:0"
     };
     let socket = UdpSocket::bind(bind_addr)?;
-    socket.connect(resolved)?;
     socket.set_nonblocking(true)?;
-    Ok(socket)
+    Ok((socket, resolved))
+}
+
+/// Discover our local LAN candidate endpoint matching the relay's IP family
+/// and our bound UDP port (best-effort; returns `None` on loopback/failure).
+fn discover_lan_candidate(socket: &UdpSocket, relay_addr: SocketAddr) -> Option<SocketAddr> {
+    let local_port = socket.local_addr().ok()?.port();
+    if local_port == 0 {
+        return None;
+    }
+    let probe_bind = if relay_addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let probe = UdpSocket::bind(probe_bind).ok()?;
+    probe.connect(relay_addr).ok()?;
+    let ip = probe.local_addr().ok()?.ip();
+    if ip.is_unspecified() || ip.is_loopback() {
+        return None;
+    }
+    Some(SocketAddr::new(ip, local_port))
 }
 
 impl NetThread {
-    /// Spawn the transport thread for `config` (HELLO + HB + receive + commands).
+    /// Spawn the transport thread for `config` (HELLO + HB + P2P + receive + commands).
     pub fn spawn(config: &NetConfig) -> Result<Self, OverlayError> {
-        let socket = bind_and_connect(&config.server).map_err(|err| io_err("udp connect", err))?;
+        let (socket, relay_addr) =
+            bind_socket(&config.server).map_err(|err| io_err("udp bind", err))?;
 
         let hello = encode_frame(
             &Frame::Hello {
@@ -99,7 +123,7 @@ impl NetThread {
         )
         .map_err(|err| OverlayError::Msg(format!("encode hello: {err}")))?;
         socket
-            .send(&hello)
+            .send_to(&hello, relay_addr)
             .map_err(|err| io_err("send hello", err))?;
 
         let (tx_event, rx_event) = std::sync::mpsc::channel();
@@ -109,6 +133,7 @@ impl NetThread {
         let key = aead::derive_key(&config.room_secret);
         let sealer = FrameSealer::new(&config.room_secret);
         let tracker = EpochTracker::default();
+        let p2p = P2pRouter::new(config.relay_only);
         // The same HELLO bytes are re-sent on a Resync command
         // (sleep/resume resync; PROTOCOL.md "Reliability") and on every
         // reconnect attempt (issue 006).
@@ -117,10 +142,12 @@ impl NetThread {
         let handle = thread::spawn(move || {
             run(RunContext {
                 socket,
+                relay_addr,
                 server,
                 key,
                 sealer,
                 tracker,
+                p2p,
                 hello: hello_resend,
                 pending_dup: VecDeque::new(),
                 tx: tx_event,
@@ -176,24 +203,63 @@ impl NetThread {
 
     /// Queue a membrane knock frame (reliable/duplicate like AFK: sealed
     /// once, re-sent ~300 ms later with the same bytes).
-    pub fn send_knock(&self, monitor_idx: u8, x: u16, y: u16, impulse: u8) {
+    pub fn send_knock(&self, monitor_idx: u8, x: u16, y: u16, impulse: u8, rel_x: i16, rel_y: i16) {
         let _ = self.tx.send(NetCommand::Knock {
             monitor_idx,
             x,
             y,
             impulse,
+            rel_x,
+            rel_y,
         });
     }
 
-    /// Queue a toy push event (unreliable single send, like POS).
-    pub fn send_toy_push(&self, toy: u8, monitor_idx: u8, x: u16, y: u16, ix: i8, iy: i8) {
-        let _ = self.tx.send(NetCommand::ToyPush {
+    /// Queue a spatial monitor-layout frame (reliable/duplicate like AFK).
+    pub fn send_layout(&self, rects: Vec<SpatialRect>) {
+        if !rects.is_empty() {
+            let _ = self.tx.send(NetCommand::Layout { rects });
+        }
+    }
+
+    /// Queue a toy event (push or authoritative state snapshot; unreliable single send).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_toy_event(
+        &self,
+        kind: u8,
+        toy: u8,
+        monitor_idx: u8,
+        x: u16,
+        y: u16,
+        ix: i8,
+        iy: i8,
+        rel_x: i16,
+        rel_y: i16,
+        vx: i16,
+        vy: i16,
+    ) {
+        let _ = self.tx.send(NetCommand::ToyEvent {
+            kind,
             toy,
             monitor_idx,
             x,
             y,
             ix,
             iy,
+            rel_x,
+            rel_y,
+            vx,
+            vy,
+        });
+    }
+
+    /// Queue a room activity frame (`reliable`: duplicate re-send ~300 ms later).
+    pub fn send_activity(&self, kind: u8, op: u8, match_id: u16, data: Vec<u8>, reliable: bool) {
+        let _ = self.tx.send(NetCommand::Activity {
+            kind,
+            op,
+            match_id,
+            data,
+            reliable,
         });
     }
 
@@ -203,22 +269,44 @@ impl NetThread {
     pub fn send_resync(&self) {
         let _ = self.tx.send(NetCommand::Resync);
     }
+
+    /// Toggle relay-only mode live on the transport thread (todo 005).
+    pub fn set_relay_only(&self, relay_only: bool) {
+        let _ = self.tx.send(NetCommand::SetRelayOnly(relay_only));
+    }
 }
 
 fn io_err(context: &str, err: io::Error) -> OverlayError {
     OverlayError::Msg(format!("{context}: {err}"))
 }
 
-/// Send with death classification (issue 006): WouldBlock on a connected
-/// UDP socket means the send buffer is momentarily full (transient); any
-/// other error (route gone, firewall flush, adapter reset) kills the
-/// transport and triggers the backoff reconnect.
-fn try_send(socket: &UdpSocket, buf: &[u8]) -> io::Result<()> {
-    match socket.send(buf) {
+/// Send to the relay server with death classification (issue 006): WouldBlock
+/// means the send buffer is momentarily full (transient); any other error
+/// (route gone, firewall flush, adapter reset) kills the transport.
+fn try_send_relay(socket: &UdpSocket, relay_addr: SocketAddr, buf: &[u8]) -> io::Result<()> {
+    match socket.send_to(buf, relay_addr) {
         Ok(_) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+/// Route a sealed member frame to all healthy direct P2P peers (best-effort)
+/// and to the relay server if any peer is on Relay or `relay_only` is enabled.
+fn send_member_bytes(
+    socket: &UdpSocket,
+    relay_addr: SocketAddr,
+    p2p: &P2pRouter,
+    buf: &[u8],
+) -> io::Result<()> {
+    let (direct_addrs, send_relay) = p2p.route_targets();
+    for addr in direct_addrs {
+        let _ = socket.send_to(buf, addr);
+    }
+    if send_relay {
+        try_send_relay(socket, relay_addr, buf)?;
+    }
+    Ok(())
 }
 
 /// Dev telemetry (TONARIA_RECONNECT_LOG=1): compiled out of release,
@@ -238,18 +326,17 @@ fn telemetry(_event: &str) {}
 /// limit).
 struct RunContext {
     socket: UdpSocket,
+    relay_addr: SocketAddr,
     server: String,
     key: [u8; KEY_LEN],
     sealer: FrameSealer,
     tracker: EpochTracker,
+    p2p: P2pRouter,
     /// The ORIGINAL HELLO bytes: re-sent on Resync and on every reconnect
     /// attempt (issue 006).
     hello: Vec<u8>,
     /// Pending reliable duplicates (PROTOCOL.md "Reliability"): sealed bytes
-    /// of reliable member frames (AFK, KNOCK), re-sent ~300 ms later. A
-    /// queue, not a single slot: the duplicate windows of two reliable
-    /// frames can overlap. Cleared on transport death (the bytes carry the
-    /// old session and must not survive a rejoin).
+    /// of reliable member frames (AFK, KNOCK, LAYOUT), re-sent ~300 ms later.
     pending_dup: VecDeque<(Instant, Vec<u8>)>,
     tx: Sender<NetEvent>,
     rx_command: Receiver<NetCommand>,
@@ -276,7 +363,7 @@ fn run(mut ctx: RunContext) {
     let mut rehello_guard: Option<Instant> =
         Some(Instant::now() + Duration::from_millis(REJOIN_PROBE_MS));
 
-    loop {
+    'net_loop: loop {
         let now = start.elapsed().as_millis() as u64;
 
         // 1. Retry deadline reached: rebind (if the transport died) and
@@ -285,9 +372,11 @@ fn run(mut ctx: RunContext) {
             if Instant::now() >= at {
                 retry_at = None;
                 if needs_rebind {
-                    match bind_and_connect(&ctx.server) {
-                        Ok(rebound) => {
+                    match bind_socket(&ctx.server) {
+                        Ok((rebound, relay_addr)) => {
                             ctx.socket = rebound;
+                            ctx.relay_addr = relay_addr;
+                            ctx.p2p.reset();
                             needs_rebind = false;
                         }
                         Err(err) => {
@@ -299,7 +388,7 @@ fn run(mut ctx: RunContext) {
                         }
                     }
                 }
-                if try_send(&ctx.socket, &ctx.hello).is_err() {
+                if try_send_relay(&ctx.socket, ctx.relay_addr, &ctx.hello).is_err() {
                     telemetry("re-HELLO send failed; retrying");
                     retry_at = Some(Instant::now() + backoff.next_delay());
                     continue;
@@ -316,7 +405,7 @@ fn run(mut ctx: RunContext) {
         if retry_at.is_none() && session.is_none() {
             if let Some(guard) = rehello_guard {
                 if Instant::now() >= guard {
-                    if try_send(&ctx.socket, &ctx.hello).is_err() {
+                    if try_send_relay(&ctx.socket, ctx.relay_addr, &ctx.hello).is_err() {
                         telemetry("re-HELLO guard send failed; backoff reconnect");
                         needs_rebind = true;
                         retry_at = Some(Instant::now() + backoff.next_delay());
@@ -350,9 +439,19 @@ fn run(mut ctx: RunContext) {
                     // a session change. A send failure here is transport
                     // death (issue 006).
                     NetCommand::Resync => {
-                        if try_send(&ctx.socket, &ctx.hello).is_err() {
+                        if try_send_relay(&ctx.socket, ctx.relay_addr, &ctx.hello).is_err() {
                             transport_dead = true;
                             break;
+                        }
+                    }
+                    NetCommand::SetRelayOnly(relay_only) => {
+                        for peer_session in ctx.p2p.set_relay_only(relay_only, now) {
+                            let _ = ctx.tx.send(NetEvent::PeerLink {
+                                session: peer_session,
+                                direct: false,
+                                rtt_ms: None,
+                                loss_pct: Some(0.0),
+                            });
                         }
                     }
                     NetCommand::Pos {
@@ -377,7 +476,9 @@ fn run(mut ctx: RunContext) {
                             rel_y,
                         };
                         if let Ok(raw) = ctx.sealer.seal(&frame, session, now as u16) {
-                            if try_send(&ctx.socket, &raw).is_err() {
+                            if send_member_bytes(&ctx.socket, ctx.relay_addr, &ctx.p2p, &raw)
+                                .is_err()
+                            {
                                 transport_dead = true;
                                 break;
                             }
@@ -387,13 +488,11 @@ fn run(mut ctx: RunContext) {
                         let Some(session) = session else {
                             continue; // not joined yet: nothing to stamp
                         };
-                        // Reliable member frame (PROTOCOL.md "Reliability"):
-                        // seal ONCE, send immediately, re-send the SAME sealed
-                        // bytes ~300 ms later (step 2b). Re-sealing would
-                        // advance seq and split one message into two events.
                         let frame = Frame::Afk { state };
                         if let Ok(raw) = ctx.sealer.seal(&frame, session, now as u16) {
-                            if try_send(&ctx.socket, &raw).is_err() {
+                            if send_member_bytes(&ctx.socket, ctx.relay_addr, &ctx.p2p, &raw)
+                                .is_err()
+                            {
                                 transport_dead = true;
                                 break;
                             }
@@ -408,20 +507,24 @@ fn run(mut ctx: RunContext) {
                         x,
                         y,
                         impulse,
+                        rel_x,
+                        rel_y,
                     } => {
                         let Some(session) = session else {
                             continue; // not joined yet: nothing to stamp
                         };
-                        // Reliable member frame (stage 5): the same
-                        // seal-once/re-send pattern as AFK.
                         let frame = Frame::Knock {
                             monitor_idx,
                             x,
                             y,
                             impulse,
+                            rel_x,
+                            rel_y,
                         };
                         if let Ok(raw) = ctx.sealer.seal(&frame, session, now as u16) {
-                            if try_send(&ctx.socket, &raw).is_err() {
+                            if send_member_bytes(&ctx.socket, ctx.relay_addr, &ctx.p2p, &raw)
+                                .is_err()
+                            {
                                 transport_dead = true;
                                 break;
                             }
@@ -431,52 +534,118 @@ fn run(mut ctx: RunContext) {
                             ));
                         }
                     }
-                    NetCommand::ToyPush {
+                    NetCommand::Layout { rects } => {
+                        let Some(session) = session else {
+                            continue;
+                        };
+                        let frame = Frame::Layout { rects };
+                        if let Ok(raw) = ctx.sealer.seal(&frame, session, now as u16) {
+                            if send_member_bytes(&ctx.socket, ctx.relay_addr, &ctx.p2p, &raw)
+                                .is_err()
+                            {
+                                transport_dead = true;
+                                break;
+                            }
+                            ctx.pending_dup.push_back((
+                                Instant::now() + Duration::from_millis(RELIABLE_DUP_MS),
+                                raw,
+                            ));
+                        }
+                    }
+                    NetCommand::ToyEvent {
+                        kind,
                         toy,
                         monitor_idx,
                         x,
                         y,
                         ix,
                         iy,
+                        rel_x,
+                        rel_y,
+                        vx,
+                        vy,
                     } => {
                         let Some(session) = session else {
                             continue; // not joined yet: nothing to stamp
                         };
-                        // Unreliable member frame (stage 5): single send,
-                        // like POS — no duplicate window.
                         let frame = Frame::ToyEvent {
-                            kind: TOY_KIND_PUSH,
+                            kind,
                             toy,
                             monitor_idx,
                             x,
                             y,
                             ix,
                             iy,
+                            rel_x,
+                            rel_y,
+                            vx,
+                            vy,
                         };
                         if let Ok(raw) = ctx.sealer.seal(&frame, session, now as u16) {
-                            if try_send(&ctx.socket, &raw).is_err() {
+                            if send_member_bytes(&ctx.socket, ctx.relay_addr, &ctx.p2p, &raw)
+                                .is_err()
+                            {
                                 transport_dead = true;
                                 break;
+                            }
+                        }
+                    }
+                    NetCommand::Activity {
+                        kind,
+                        op,
+                        match_id,
+                        data,
+                        reliable,
+                    } => {
+                        let Some(session) = session else {
+                            continue; // not joined yet: nothing to stamp
+                        };
+                        let frame = Frame::Activity {
+                            kind,
+                            op,
+                            match_id,
+                            data,
+                        };
+                        if let Ok(raw) = ctx.sealer.seal(&frame, session, now as u16) {
+                            if send_member_bytes(&ctx.socket, ctx.relay_addr, &ctx.p2p, &raw)
+                                .is_err()
+                            {
+                                transport_dead = true;
+                                break;
+                            }
+                            if reliable {
+                                ctx.pending_dup.push_back((
+                                    Instant::now() + Duration::from_millis(RELIABLE_DUP_MS),
+                                    raw,
+                                ));
                             }
                         }
                     }
                 }
             }
         } else {
-            while ctx.rx_command.try_recv().is_ok() {}
+            while let Ok(cmd) = ctx.rx_command.try_recv() {
+                if let NetCommand::SetRelayOnly(relay_only) = cmd {
+                    for peer_session in ctx.p2p.set_relay_only(relay_only, now) {
+                        let _ = ctx.tx.send(NetEvent::PeerLink {
+                            session: peer_session,
+                            direct: false,
+                            rtt_ms: None,
+                            loss_pct: Some(0.0),
+                        });
+                    }
+                }
+            }
         }
 
         // 2b. Reliable duplicates due (PROTOCOL.md "Reliability"): re-send
-        // the SAME sealed bytes ~300 ms after the first send. The whole
-        // queue is taken out (the borrow ends cleanly); entries not yet due
-        // go back. Any send failure is transport death; the queue dies with
-        // the context (old-session bytes must not survive a rejoin).
+        // the SAME sealed bytes ~300 ms after the first send.
         if retry_at.is_none() {
             let mut due_queue = std::mem::take(&mut ctx.pending_dup);
             let mut still_pending = VecDeque::new();
             while let Some((due, bytes)) = due_queue.pop_front() {
                 if Instant::now() >= due {
-                    if try_send(&ctx.socket, &bytes).is_err() {
+                    if send_member_bytes(&ctx.socket, ctx.relay_addr, &ctx.p2p, &bytes).is_err() {
                         transport_dead = true;
                     }
                 } else {
@@ -493,24 +662,63 @@ fn run(mut ctx: RunContext) {
             needs_rebind = true;
             retry_at = Some(Instant::now() + backoff.next_delay());
             ctx.pending_dup.clear(); // old-session sealed bytes must not survive
+            ctx.p2p.reset();
             continue;
         }
 
-        // 4. Heartbeat, only on the live transport and only once the
-        // session is known: the server checks the session binding on HB
-        // too (session 0 would be dropped). The 5 s HB doubles as the
-        // route probe (issue 006): a send error here kills the transport.
+        // 4. Heartbeat + P2P / Relay RTT probes (live transport, session known).
         if retry_at.is_none() {
             if let Some(hb_session) = session {
                 if now.saturating_sub(last_hb_ms) >= HB_INTERVAL_MS {
                     last_hb_ms = now;
                     if let Ok(hb) = encode_frame(&Frame::Hb, hb_session, 0, now as u16) {
-                        if try_send(&ctx.socket, &hb).is_err() {
+                        if try_send_relay(&ctx.socket, ctx.relay_addr, &hb).is_err() {
                             telemetry("heartbeat send failed; backoff reconnect");
                             session = None;
                             needs_rebind = true;
                             retry_at = Some(Instant::now() + backoff.next_delay());
+                            ctx.p2p.reset();
                             continue;
+                        }
+                    }
+                }
+                let (probes, link_updates) = ctx.p2p.poll_probes(now);
+                for upd in link_updates {
+                    let _ = ctx.tx.send(NetEvent::PeerLink {
+                        session: upd.session,
+                        direct: upd.direct,
+                        rtt_ms: None,
+                        loss_pct: Some(upd.loss_pct),
+                    });
+                }
+                for probe in probes {
+                    match probe {
+                        ProbeAction::Direct {
+                            target_session,
+                            addr,
+                            ping_id,
+                        } => {
+                            let frame = Frame::Ping {
+                                target_session,
+                                ping_id,
+                                direct: 1,
+                            };
+                            if let Ok(raw) = ctx.sealer.seal(&frame, hb_session, now as u16) {
+                                let _ = ctx.socket.send_to(&raw, addr);
+                            }
+                        }
+                        ProbeAction::Relay {
+                            target_session,
+                            ping_id,
+                        } => {
+                            let frame = Frame::Ping {
+                                target_session,
+                                ping_id,
+                                direct: 0,
+                            };
+                            if let Ok(raw) = ctx.sealer.seal(&frame, hb_session, now as u16) {
+                                let _ = try_send_relay(&ctx.socket, ctx.relay_addr, &raw);
+                            }
                         }
                     }
                 }
@@ -518,121 +726,239 @@ fn run(mut ctx: RunContext) {
         }
 
         // 5. Receive (live transport only: while a retry is pending the
-        // socket is dead or the room state is settling).
+        // socket is dead or the room state is settling). Drain up to
+        // MAX_RECV_BURST queued datagrams per iteration until WouldBlock so
+        // multi-peer bursts never queue behind POLL_MS.
         if retry_at.is_none() {
-            match ctx.socket.recv(&mut buf) {
-                Ok(len) => {
-                    let packet = &buf[..len];
-                    // Sealed member payloads open end-to-end (PROTOCOL.md
-                    // "AEAD & room secret"); control frames stay plaintext.
-                    // Wrong secret, tampering, or an unresolvable epoch
-                    // drop silently.
-                    let decoded = Header::decode(packet).ok().and_then(|(header, _)| {
-                        if aead::is_sealed(header.msg_type) {
-                            aead::open_member_frame(
-                                &ctx.key,
-                                &mut ctx.tracker,
-                                header,
-                                &packet[HEADER_SIZE..],
-                            )
-                            .map(|frame| (header, frame))
-                        } else {
-                            decode_frame(packet).ok()
+            for _ in 0..MAX_RECV_BURST {
+                if retry_at.is_some() {
+                    break;
+                }
+                match ctx.socket.recv_from(&mut buf) {
+                    Ok((len, src_addr)) => {
+                        let packet = &buf[..len];
+                        let from_relay = src_addr == ctx.relay_addr;
+                        if !accept_packet_source(from_relay, ctx.p2p.relay_only()) {
+                            continue;
                         }
-                    });
-                    if let Some((header, frame)) = decoded {
-                        match &frame {
-                            Frame::Joined { .. } => {
-                                // JOINED header carries our own session
-                                // (server convention). A changed session
-                                // means rejoin/resync/reconnect: fresh
-                                // sender counter, unknown peer counters.
-                                if session != Some(header.session_id) {
-                                    // Dev telemetry (TONARIA_RESYNC_LOG=1):
-                                    // a re-HELLO answer carries a reissued
-                                    // session.
-                                    #[cfg(feature = "dev")]
-                                    if std::env::var_os("TONARIA_RESYNC_LOG").is_some() {
-                                        eprintln!(
-                                            "tonaria-resync: session reissued {:?} -> {}",
-                                            session, header.session_id
-                                        );
+                        // Sealed member payloads open end-to-end (PROTOCOL.md
+                        // "AEAD & room secret"); plaintext control frames are
+                        // accepted ONLY from `ctx.relay_addr`.
+                        let decoded = Header::decode(packet).ok().and_then(|(header, _)| {
+                            if aead::is_sealed(header.msg_type) {
+                                aead::open_member_frame(
+                                    &ctx.key,
+                                    &mut ctx.tracker,
+                                    header,
+                                    &packet[HEADER_SIZE..],
+                                )
+                                .map(|frame| (header, frame))
+                            } else if from_relay {
+                                decode_frame(packet).ok()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((header, frame)) = decoded {
+                            if !from_relay && header.session_id != 0 {
+                                let was_direct = ctx.p2p.is_direct(header.session_id);
+                                ctx.p2p.on_direct_packet(header.session_id, src_addr, now);
+                                if !was_direct && ctx.p2p.is_direct(header.session_id) {
+                                    let _ = ctx.tx.send(NetEvent::PeerLink {
+                                        session: header.session_id,
+                                        direct: true,
+                                        rtt_ms: None,
+                                        loss_pct: Some(0.0),
+                                    });
+                                }
+                            }
+                            match &frame {
+                                Frame::Joined { peers } => {
+                                    if session != Some(header.session_id) {
+                                        #[cfg(feature = "dev")]
+                                        if std::env::var_os("TONARIA_RESYNC_LOG").is_some() {
+                                            eprintln!(
+                                                "tonaria-resync: session reissued {:?} -> {}",
+                                                session, header.session_id
+                                            );
+                                        }
+                                        ctx.sealer.reset();
                                     }
-                                    ctx.sealer.reset();
-                                }
-                                session = Some(header.session_id);
-                                ctx.tracker.clear();
-                                // Issue 006: a successful JOINED resets the
-                                // reconnect backoff, the refusal streak, and
-                                // the re-HELLO guard.
-                                backoff.reset();
-                                refusal_streak = 0;
-                                rehello_guard = None;
-                                telemetry(&format!(
-                                    "joined; backoff reset (session {})",
-                                    header.session_id
-                                ));
-                            }
-                            Frame::PeerJoin { session: peer, .. }
-                            | Frame::PeerLeave { session: peer } => {
-                                // Session lifecycle: drop stale epoch
-                                // tracking (the server reuses session ids).
-                                ctx.tracker.forget(*peer);
-                            }
-                            Frame::Refused { reason } => {
-                                // Issue 006 refused-rejoin retry: nick taken
-                                // / room full are transient (the sweep frees
-                                // our own old binding from a NEW source
-                                // address; a leaving member frees a seat) —
-                                // retry the re-HELLO on the backoff schedule
-                                // WITHOUT rebind (the socket is alive).
-                                // Bad room / version mismatch are permanent:
-                                // forward the terminal refusal to the UI.
-                                if refusal_retryable(*reason)
-                                    && refusal_streak < REFUSAL_MAX_RETRIES
-                                {
-                                    refusal_streak += 1;
-                                    let delay = backoff.next_delay();
-                                    retry_at = Some(Instant::now() + delay);
-                                    // The retry re-HELLOs under a fresh
-                                    // binding: old-session bytes must not
-                                    // survive (mirrors the death paths).
-                                    ctx.pending_dup.clear();
+                                    session = Some(header.session_id);
+                                    ctx.tracker.clear();
+                                    ctx.p2p.reset();
+                                    for p in peers {
+                                        ctx.p2p.add_peer(p.session, now);
+                                    }
+                                    // Announce optional local LAN candidate to peers.
+                                    if !ctx.p2p.relay_only() {
+                                        if let Some(lan) =
+                                            discover_lan_candidate(&ctx.socket, ctx.relay_addr)
+                                        {
+                                            let cand = Frame::P2pCandidate { addr: lan };
+                                            if let Ok(raw) = ctx.sealer.seal(
+                                                &cand,
+                                                header.session_id,
+                                                now as u16,
+                                            ) {
+                                                let _ = try_send_relay(
+                                                    &ctx.socket,
+                                                    ctx.relay_addr,
+                                                    &raw,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    backoff.reset();
+                                    refusal_streak = 0;
+                                    rehello_guard = None;
                                     telemetry(&format!(
-                                        "refused (reason {reason}); re-HELLO retry {refusal_streak}/{REFUSAL_MAX_RETRIES} in {} ms",
-                                        delay.as_millis()
+                                        "joined; backoff reset (session {})",
+                                        header.session_id
                                     ));
-                                    continue;
                                 }
-                                telemetry(&format!(
-                                    "refused (reason {reason}): terminal after {refusal_streak} retries"
-                                ));
-                                refusal_streak = 0;
-                                // Terminal: stop all retry machinery (the
-                                // re-HELLO guard would otherwise keep
-                                // re-HELLOing a permanent refusal).
-                                retry_at = None;
-                                needs_rebind = false;
-                                rehello_guard = None;
+                                Frame::PeerJoin { session: peer, .. } => {
+                                    ctx.tracker.forget(*peer);
+                                    ctx.p2p.add_peer(*peer, now);
+                                    if let Some(my_session) = session {
+                                        if !ctx.p2p.relay_only() {
+                                            if let Some(lan) =
+                                                discover_lan_candidate(&ctx.socket, ctx.relay_addr)
+                                            {
+                                                let cand = Frame::P2pCandidate { addr: lan };
+                                                if let Ok(raw) =
+                                                    ctx.sealer.seal(&cand, my_session, now as u16)
+                                                {
+                                                    let _ = try_send_relay(
+                                                        &ctx.socket,
+                                                        ctx.relay_addr,
+                                                        &raw,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Frame::PeerLeave { session: peer } => {
+                                    ctx.tracker.forget(*peer);
+                                    ctx.p2p.remove_peer(*peer);
+                                }
+                                Frame::PeerEndpoint {
+                                    session: peer,
+                                    addr,
+                                } if from_relay => {
+                                    ctx.p2p.add_candidate(*peer, *addr, now);
+                                }
+                                Frame::P2pCandidate { addr } => {
+                                    if header.session_id != 0 {
+                                        ctx.p2p.add_candidate(header.session_id, *addr, now);
+                                    }
+                                }
+                                Frame::Ping {
+                                    target_session,
+                                    ping_id,
+                                    direct: _,
+                                } => {
+                                    if let Some(my_session) = session {
+                                        if *target_session == 0 || *target_session == my_session {
+                                            let reply = Frame::Pong {
+                                                target_session: header.session_id,
+                                                ping_id: *ping_id,
+                                                direct: if !from_relay { 1 } else { 0 },
+                                            };
+                                            if let Ok(raw) =
+                                                ctx.sealer.seal(&reply, my_session, now as u16)
+                                            {
+                                                if !from_relay {
+                                                    let _ = ctx.socket.send_to(&raw, src_addr);
+                                                } else {
+                                                    let _ = try_send_relay(
+                                                        &ctx.socket,
+                                                        ctx.relay_addr,
+                                                        &raw,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Frame::Pong {
+                                    target_session,
+                                    ping_id,
+                                    direct,
+                                } => {
+                                    if Some(*target_session) == session {
+                                        let is_direct = *direct != 0 && !from_relay;
+                                        if let Some(sample) = ctx.p2p.on_pong(
+                                            header.session_id,
+                                            *ping_id,
+                                            is_direct,
+                                            (!from_relay).then_some(src_addr),
+                                            now,
+                                        ) {
+                                            if ctx
+                                                .tx
+                                                .send(NetEvent::PeerLink {
+                                                    session: sample.session,
+                                                    direct: sample.direct,
+                                                    rtt_ms: Some(sample.rtt_ms),
+                                                    loss_pct: Some(sample.loss_pct),
+                                                })
+                                                .is_err()
+                                            {
+                                                break 'net_loop;
+                                            }
+                                        }
+                                    }
+                                }
+                                Frame::Refused { reason } => {
+                                    if refusal_retryable(*reason)
+                                        && refusal_streak < REFUSAL_MAX_RETRIES
+                                    {
+                                        refusal_streak += 1;
+                                        let delay = backoff.next_delay();
+                                        retry_at = Some(Instant::now() + delay);
+                                        ctx.pending_dup.clear();
+                                        telemetry(&format!(
+                                            "refused (reason {reason}); re-HELLO retry {refusal_streak}/{REFUSAL_MAX_RETRIES} in {} ms",
+                                            delay.as_millis()
+                                        ));
+                                        break;
+                                    }
+                                    telemetry(&format!(
+                                        "refused (reason {reason}): terminal after {refusal_streak} retries"
+                                    ));
+                                    refusal_streak = 0;
+                                    retry_at = None;
+                                    needs_rebind = false;
+                                    rehello_guard = None;
+                                }
+                                _ => {}
                             }
-                            _ => {}
-                        }
-                        if let Some(event) = to_event(header, frame) {
-                            if ctx.tx.send(event).is_err() {
-                                break; // UI dropped the receiver: stop.
+                            if let Some(event) = to_event(header, frame) {
+                                if ctx.tx.send(event).is_err() {
+                                    break 'net_loop; // UI dropped the receiver: stop.
+                                }
                             }
                         }
                     }
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                Err(err) => {
-                    // Transport death (issue 006): rebind + re-HELLO on
-                    // the backoff schedule.
-                    telemetry(&format!("recv error ({err}); backoff reconnect"));
-                    session = None;
-                    needs_rebind = true;
-                    retry_at = Some(Instant::now() + backoff.next_delay());
-                    ctx.pending_dup.clear();
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {
+                        // Windows WSAECONNRESET (10054) on unconnected UDP socket:
+                        // ICMP Port Unreachable from a failed P2P probe, NOT relay death.
+                        continue;
+                    }
+                    Err(err) => {
+                        // Transport death (issue 006): rebind + re-HELLO on
+                        // the backoff schedule.
+                        telemetry(&format!("recv error ({err}); backoff reconnect"));
+                        session = None;
+                        needs_rebind = true;
+                        retry_at = Some(Instant::now() + backoff.next_delay());
+                        ctx.pending_dup.clear();
+                        ctx.p2p.reset();
+                        break;
+                    }
                 }
             }
         }
@@ -653,6 +979,7 @@ fn to_event(header: Header, frame: Frame) -> Option<NetEvent> {
             monitor_idx,
             x,
             y,
+            flags,
             rel_x,
             rel_y,
             ..
@@ -661,9 +988,11 @@ fn to_event(header: Header, frame: Frame) -> Option<NetEvent> {
             monitor_idx,
             x,
             y,
+            flags,
             rel_x,
             rel_y,
             seq: header.seq,
+            ts_ms: header.ts_ms,
         }),
         Frame::Afk { state } => Some(NetEvent::PeerAfk {
             session: header.session_id,
@@ -675,12 +1004,21 @@ fn to_event(header: Header, frame: Frame) -> Option<NetEvent> {
             x,
             y,
             impulse,
+            rel_x,
+            rel_y,
         } => Some(NetEvent::PeerKnock {
             session: header.session_id,
             monitor_idx,
             x,
             y,
             impulse,
+            rel_x,
+            rel_y,
+            seq: header.seq,
+        }),
+        Frame::Layout { rects } => Some(NetEvent::PeerLayout {
+            session: header.session_id,
+            rects,
             seq: header.seq,
         }),
         Frame::ToyEvent {
@@ -691,6 +1029,10 @@ fn to_event(header: Header, frame: Frame) -> Option<NetEvent> {
             y,
             ix,
             iy,
+            rel_x,
+            rel_y,
+            vx,
+            vy,
         } => Some(NetEvent::PeerToy {
             session: header.session_id,
             kind,
@@ -700,6 +1042,23 @@ fn to_event(header: Header, frame: Frame) -> Option<NetEvent> {
             y,
             ix,
             iy,
+            rel_x,
+            rel_y,
+            vx,
+            vy,
+            seq: header.seq,
+        }),
+        Frame::Activity {
+            kind,
+            op,
+            match_id,
+            data,
+        } => Some(NetEvent::PeerActivity {
+            session: header.session_id,
+            kind,
+            op,
+            match_id,
+            data,
             seq: header.seq,
         }),
         Frame::Refused { reason } => Some(NetEvent::Refused { reason }),
@@ -726,7 +1085,7 @@ mod tests {
             },
             7,
             9,
-            0,
+            1234,
         )
         .expect("pos encodes");
         let (header, frame) = decode_frame(&raw).expect("pos decodes");
@@ -736,9 +1095,11 @@ mod tests {
                 monitor_idx,
                 x,
                 y,
+                flags: _,
                 rel_x,
                 rel_y,
                 seq,
+                ts_ms,
             }) => {
                 assert_eq!(session, 7);
                 assert_eq!(monitor_idx, 2);
@@ -747,6 +1108,7 @@ mod tests {
                 assert_eq!(rel_x, -1024);
                 assert_eq!(rel_y, 512);
                 assert_eq!(seq, 9);
+                assert_eq!(ts_ms, 1234);
             }
             other => panic!("expected PeerPos, got {other:?}"),
         }
@@ -854,9 +1216,11 @@ mod tests {
                 monitor_idx,
                 x,
                 y,
+                flags: _,
                 rel_x,
                 rel_y,
                 seq,
+                ts_ms,
             }) => {
                 assert_eq!(session, 7);
                 assert_eq!(monitor_idx, 2);
@@ -865,6 +1229,7 @@ mod tests {
                 assert_eq!(rel_x, -2048);
                 assert_eq!(rel_y, 1024);
                 assert_eq!(seq, 1);
+                assert_eq!(ts_ms, 0);
             }
             other => panic!("expected PeerPos, got {other:?}"),
         }
@@ -1039,6 +1404,8 @@ mod tests {
                 x: 300,
                 y: 400,
                 impulse: 77,
+                rel_x: -1024,
+                rel_y: 2048,
             },
             9,
             13,
@@ -1053,6 +1420,8 @@ mod tests {
                 x,
                 y,
                 impulse,
+                rel_x,
+                rel_y,
                 seq,
             }) => {
                 assert_eq!(session, 9);
@@ -1060,6 +1429,8 @@ mod tests {
                 assert_eq!(x, 300);
                 assert_eq!(y, 400);
                 assert_eq!(impulse, 77);
+                assert_eq!(rel_x, -1024);
+                assert_eq!(rel_y, 2048);
                 assert_eq!(seq, 13);
             }
             other => panic!("expected PeerKnock, got {other:?}"),
@@ -1078,6 +1449,10 @@ mod tests {
                 y: 600,
                 ix: -3,
                 iy: 8,
+                rel_x: 1024,
+                rel_y: 512,
+                vx: -128,
+                vy: 256,
             },
             10,
             21,
@@ -1095,6 +1470,10 @@ mod tests {
                 y,
                 ix,
                 iy,
+                rel_x,
+                rel_y,
+                vx,
+                vy,
                 seq,
             }) => {
                 assert_eq!(session, 10);
@@ -1105,6 +1484,10 @@ mod tests {
                 assert_eq!(y, 600);
                 assert_eq!(ix, -3);
                 assert_eq!(iy, 8);
+                assert_eq!(rel_x, 1024);
+                assert_eq!(rel_y, 512);
+                assert_eq!(vx, -128);
+                assert_eq!(vy, 256);
                 assert_eq!(seq, 21);
             }
             other => panic!("expected PeerToy, got {other:?}"),
@@ -1125,6 +1508,8 @@ mod tests {
                     x: 10,
                     y: 20,
                     impulse: 50,
+                    rel_x: 512,
+                    rel_y: 0,
                 },
                 7,
                 0,
@@ -1150,6 +1535,45 @@ mod tests {
     }
 
     #[test]
+    fn sealed_layout_packet_opens_to_peer_layout() {
+        let secret = [0xA5u8; ROOM_SECRET_LEN];
+        let key = aead::derive_key(&secret);
+        let mut sealer = FrameSealer::new(&secret);
+        let mut tracker = EpochTracker::default();
+        let rects = vec![SpatialRect {
+            left: 0,
+            top: 0,
+            right: 3641,
+            bottom: 2048,
+        }];
+        let packet = sealer
+            .seal(
+                &Frame::Layout {
+                    rects: rects.clone(),
+                },
+                5,
+                0,
+            )
+            .expect("seals");
+        let (header, _) = Header::decode(&packet).expect("header");
+        assert!(aead::is_sealed(header.msg_type));
+        let frame = aead::open_member_frame(&key, &mut tracker, header, &packet[HEADER_SIZE..])
+            .expect("opens");
+        match to_event(header, frame) {
+            Some(NetEvent::PeerLayout {
+                session,
+                rects: decoded,
+                seq,
+            }) => {
+                assert_eq!(session, 5);
+                assert_eq!(decoded, rects);
+                assert_eq!(seq, 1);
+            }
+            other => panic!("expected PeerLayout, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn sealed_toy_packet_opens_to_peer_toy() {
         use tonaria_protocol::types::{TOY_BALL, TOY_KIND_PUSH};
         let secret = [0xAFu8; ROOM_SECRET_LEN];
@@ -1166,6 +1590,10 @@ mod tests {
                     y: 2,
                     ix: 4,
                     iy: -6,
+                    rel_x: 100,
+                    rel_y: 200,
+                    vx: 10,
+                    vy: -20,
                 },
                 7,
                 0,

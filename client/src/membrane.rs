@@ -265,17 +265,89 @@ pub fn subdivide(segments: &[Segment], target_px: i32) -> Vec<Segment> {
     out
 }
 
-/// Index of the segment nearest to a point, and its distance (px).
+/// Index of the membrane segment (outer wall OR internal seam) nearest to a
+/// point, and its distance (px). Used for peer `KNOCK` placement so a peer
+/// knocking their own outer wall where the receiver has an internal monitor
+/// seam still triggers the knock on that seam, while distant off-screen walls
+/// or interior points remain filtered by distance (issues 007 + 009). Pure.
 pub fn nearest_segment(segments: &[Segment], x: i32, y: i32) -> Option<(usize, f32)> {
     segments
         .iter()
         .enumerate()
-        .map(|(index, seg)| (index, point_segment_distance(seg, x as f32, y as f32)))
+        .map(|(index, seg)| {
+            (
+                index,
+                point_segment_distance(seg, x as f32, y as f32),
+                seg.seam,
+            )
+        })
         .min_by(|left, right| {
             left.1
                 .partial_cmp(&right.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.2.cmp(&right.2))
         })
+        .map(|(index, dist, _)| (index, dist))
+}
+
+/// Detect a true monitor-side crossing (`prev` -> `curr`) across an internal
+/// seam (`seg.seam == true`), returning the crossed segment and intersection
+/// point. Uses Windows half-open monitor ownership (`coord < seam` vs
+/// `coord >= seam`) so slow 1-px crossings fire exactly once and touching a
+/// seam without switching sides never fires (issue 009). Pure.
+pub fn detect_seam_crossing(
+    segments: &[Segment],
+    prev: (i32, i32),
+    curr: (i32, i32),
+) -> Option<(Segment, (i32, i32))> {
+    if prev == curr {
+        return None;
+    }
+    let mut crossing: Option<(f32, Segment, (i32, i32))> = None;
+    for &seg in segments {
+        if !seg.seam {
+            continue;
+        }
+        let hit = if seg.ax == seg.bx {
+            // Vertical seam at x = sx, spanning y in [min_y, max_y].
+            let sx = seg.ax;
+            let side0 = prev.0 < sx;
+            let side1 = curr.0 < sx;
+            if side0 == side1 {
+                None
+            } else {
+                let dx = (curr.0 - prev.0) as f32;
+                let t = (sx - prev.0) as f32 / dx;
+                let y = prev.1 as f32 + (curr.1 - prev.1) as f32 * t;
+                let min_y = seg.ay.min(seg.by) as f32;
+                let max_y = seg.ay.max(seg.by) as f32;
+                (y >= min_y && y <= max_y).then_some((t, (sx, y.round() as i32)))
+            }
+        } else if seg.ay == seg.by {
+            // Horizontal seam at y = sy, spanning x in [min_x, max_x].
+            let sy = seg.ay;
+            let side0 = prev.1 < sy;
+            let side1 = curr.1 < sy;
+            if side0 == side1 {
+                None
+            } else {
+                let dy = (curr.1 - prev.1) as f32;
+                let t = (sy - prev.1) as f32 / dy;
+                let x = prev.0 as f32 + (curr.0 - prev.0) as f32 * t;
+                let min_x = seg.ax.min(seg.bx) as f32;
+                let max_x = seg.ax.max(seg.bx) as f32;
+                (x >= min_x && x <= max_x).then_some((t, (x.round() as i32, sy)))
+            }
+        } else {
+            None
+        };
+        if let Some((t, pt)) = hit {
+            if crossing.is_none_or(|(best_t, _, _)| t < best_t) {
+                crossing = Some((t, seg, pt));
+            }
+        }
+    }
+    crossing.map(|(_, seg, pt)| (seg, pt))
 }
 
 /// Distance from a scene point to a segment (px).
@@ -463,13 +535,20 @@ pub fn perimeter_distances(segments: &[Segment], source: usize, hit: (i32, i32))
         return dist;
     }
 
+    // Keep outer-wall waves strictly on outer walls and seam waves strictly
+    // on internal seams: knocking an outer wall near a monitor junction must
+    // wrap around the outer screen perimeter without bleeding into internal
+    // transitions, while a peer knocking their own wall that maps onto our
+    // internal seam stays along that seam (issue 009).
+    let source_is_seam = segments[source].seam;
+
     // Unique endpoint nodes (exact coordinate keys, O(1) dedup — adjacent
     // sub-segments and corners share endpoints exactly, so the wave graph
     // stays connected; this keeps thousands of ~4 px segments fast).
     let mut nodes: Vec<(i32, i32)> = Vec::new();
     let mut node_index: std::collections::HashMap<(i32, i32), usize> =
         std::collections::HashMap::new();
-    let mut ends: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut ends: Vec<Option<(usize, usize)>> = Vec::with_capacity(n);
     let mut edges: Vec<(usize, usize, f32)> = Vec::with_capacity(n * 2 + 2);
     let hit_node = {
         let mut node_of = |x: i32, y: i32| -> usize {
@@ -483,10 +562,14 @@ pub fn perimeter_distances(segments: &[Segment], source: usize, hit: (i32, i32))
         };
         let hn = node_of(hit.0, hit.1);
         for (index, seg) in segments.iter().enumerate() {
+            if seg.seam != source_is_seam {
+                ends.push(None);
+                continue;
+            }
             let a = node_of(seg.ax, seg.ay);
             let b = node_of(seg.bx, seg.by);
             let len = ((seg.bx - seg.ax) as f32).hypot((seg.by - seg.ay) as f32);
-            ends.push((a, b));
+            ends.push(Some((a, b)));
             edges.push((a, b, len));
             if index == source {
                 // Split the source segment at the hit point.
@@ -527,8 +610,10 @@ pub fn perimeter_distances(segments: &[Segment], source: usize, hit: (i32, i32))
         }
     }
 
-    for (index, &(a, b)) in ends.iter().enumerate() {
-        dist[index] = node_dist[a].min(node_dist[b]);
+    for (index, pair) in ends.iter().enumerate() {
+        if let Some((a, b)) = *pair {
+            dist[index] = node_dist[a].min(node_dist[b]);
+        }
     }
     // The hit point lies ON the source segment: the wave starts there, so
     // the struck segment's distance is zero (not the distance to its
@@ -989,5 +1074,118 @@ mod tests {
         let hit = detect_knock(&[seam], (50, 50), (150, 50), 350.0, (1000.0, 0.0), &[])
             .expect("seam crossing");
         assert_eq!(hit.kind, KnockKind::Crossing);
+    }
+
+    #[test]
+    fn nearest_segment_includes_seams_and_detect_seam_crossing_finds_seams() {
+        let dual = build(&[
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1000,
+                bottom: 800,
+            },
+            Rect {
+                left: 1000,
+                top: 0,
+                right: 2000,
+                bottom: 800,
+            },
+        ]);
+        // Point right on the internal seam (1000, 400): nearest_segment picks
+        // the internal seam at distance 0 (so peer wall knocks mapping onto
+        // our seam render there).
+        let (idx, dist) = nearest_segment(&dual, 1000, 400).expect("seam");
+        assert!(dual[idx].seam);
+        assert!(dist < 0.5, "dist={dist}");
+
+        // Crossing the seam even slowly (no speed gate) is detected.
+        let (seg, pt) = detect_seam_crossing(&dual, (995, 400), (1005, 400)).expect("seam");
+        assert!(seg.seam);
+        assert_eq!(pt, (1000, 400));
+
+        // Slow 1-px crossing fires exactly once (never double-fires across the
+        // seam pixel), in both directions.
+        let mut forward_hits = 0;
+        if detect_seam_crossing(&dual, (999, 400), (1000, 400)).is_some() {
+            forward_hits += 1;
+        }
+        if detect_seam_crossing(&dual, (1000, 400), (1001, 400)).is_some() {
+            forward_hits += 1;
+        }
+        assert_eq!(forward_hits, 1);
+
+        let mut backward_hits = 0;
+        if detect_seam_crossing(&dual, (1001, 400), (1000, 400)).is_some() {
+            backward_hits += 1;
+        }
+        if detect_seam_crossing(&dual, (1000, 400), (999, 400)).is_some() {
+            backward_hits += 1;
+        }
+        assert_eq!(backward_hits, 1);
+
+        // Touch-and-retreat on the right monitor's seam pixel (1001 -> 1000 -> 1001)
+        // stays on the same monitor side and never fires.
+        assert!(detect_seam_crossing(&dual, (1001, 400), (1000, 400)).is_none());
+        assert!(detect_seam_crossing(&dual, (1000, 400), (1001, 400)).is_none());
+
+        // Moving inside one monitor or standing still produces None.
+        assert!(detect_seam_crossing(&dual, (100, 400), (200, 400)).is_none());
+        assert!(detect_seam_crossing(&dual, (1000, 400), (1000, 400)).is_none());
+    }
+
+    #[test]
+    fn perimeter_distances_do_not_bleed_between_outer_walls_and_seams() {
+        let dual = subdivide(
+            &build(&[rect(0, 0, 1000, 800), rect(1000, 0, 2000, 800)]),
+            50,
+        );
+        // Hit on the top outer wall just left of the monitor junction (980, 0).
+        let (outer_idx, _) = nearest_segment(&dual, 980, 0).expect("top wall");
+        assert!(!dual[outer_idx].seam);
+        let d_outer = perimeter_distances(&dual, outer_idx, (980, 0));
+        // Outer perimeter wraps cleanly across the junction onto the right monitor...
+        let right_top_idx = dual
+            .iter()
+            .position(|s| !s.seam && s.ay == 0 && s.by == 0 && s.ax >= 1000 && s.bx <= 1100)
+            .expect("right top wall");
+        assert!(
+            d_outer[right_top_idx] < 100.0,
+            "outer wave must cross junction onto neighbor top wall: {}",
+            d_outer[right_top_idx]
+        );
+        // ...and NEVER bleeds onto any internal seam segment.
+        for (i, seg) in dual.iter().enumerate() {
+            if seg.seam {
+                assert!(
+                    d_outer[i].is_infinite(),
+                    "outer wall wave bled into seam seg {i} ({:?}): dist={}",
+                    seg,
+                    d_outer[i]
+                );
+            }
+        }
+
+        // Conversely, a peer knock placed on the internal seam (1000, 400)
+        // stays strictly on seam segments and never bleeds onto outer walls.
+        let (seam_idx, _) = nearest_segment(&dual, 1000, 400).expect("seam");
+        assert!(dual[seam_idx].seam);
+        let d_seam = perimeter_distances(&dual, seam_idx, (1000, 400));
+        assert_eq!(d_seam[seam_idx], 0.0);
+        for (i, seg) in dual.iter().enumerate() {
+            if !seg.seam {
+                assert!(
+                    d_seam[i].is_infinite(),
+                    "seam wave bled into outer wall seg {i} ({:?}): dist={}",
+                    seg,
+                    d_seam[i]
+                );
+            } else {
+                assert!(
+                    d_seam[i].is_finite(),
+                    "seam segment {i} should stay connected"
+                );
+            }
+        }
     }
 }

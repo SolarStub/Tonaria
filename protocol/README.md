@@ -27,7 +27,7 @@ cargo clippy -p tonaria-protocol -- -D warnings
   pixel offsets <-> normalized u16 (0..=65535).
 - `normalize::REL_SCALE` / `rel_to_fixed` / `fixed_to_rel` — signed fixed-point
   `i16` spatial coordinates (`2048 = 1.0` primary monitor height, ~+-16.0
-  heights) carried in `POS` (`rel_x`, `rel_y`).
+  heights) carried in `POS`, `KNOCK`, and `LAYOUT` (`SpatialRect`).
 - `aead::derive_key` / `aead::seal` / `aead::open` — sealing primitives.
 - `aead::FrameSealer` / `aead::open_member_frame` / `aead::EpochTracker` —
   the wire sealing contract (`PROTOCOL.md` "AEAD & room secret"): sealed

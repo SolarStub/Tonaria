@@ -45,6 +45,10 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows_numerics::Vector2;
 
 use crate::error::OverlayError;
+#[cfg(feature = "dev")]
+use crate::interp::PlaybackMode;
+#[cfg(feature = "dev")]
+use crate::netdebug::NetDebugOverlay;
 use crate::offscreen::{INDICATOR_GAP_PX, INDICATOR_RADIUS_PX};
 use crate::render::text::{format_idle_ms, rasterize_text};
 #[cfg(feature = "dev")]
@@ -345,6 +349,140 @@ fn draw_arrow(
 /// upper-right of the arrow body, the one region the arrow never covers.
 const BAD_LINK_OFFSET: (f32, f32) = (14.0, 0.0);
 const BAD_LINK_HALF: f32 = 4.5;
+
+/// Compact stroke-only gamepad badge beside a peer cursor in a game (issue 012).
+const GAMEPAD_OFFSET: (f32, f32) = (18.0, -3.0);
+
+fn draw_gamepad_badge(
+    rt: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    x: f32,
+    y: f32,
+    color: (f32, f32, f32),
+    offset_x_extra: f32,
+) -> Result<(), OverlayError> {
+    let brush_ref: ID2D1Brush = brush.cast()?;
+    let cx = x + GAMEPAD_OFFSET.0 + offset_x_extra;
+    let cy = y + GAMEPAD_OFFSET.1;
+    // Compact gamepad silhouette (width ~14 px, height ~9 px): top edge,
+    // rounded handles left/right, recessed bottom bridge.
+    let pts = [
+        (cx - 5.0, cy - 3.5),
+        (cx + 5.0, cy - 3.5),
+        (cx + 7.0, cy - 1.5),
+        (cx + 7.0, cy + 3.5),
+        (cx + 4.5, cy + 4.5),
+        (cx + 2.5, cy + 2.0),
+        (cx - 2.5, cy + 2.0),
+        (cx - 4.5, cy + 4.5),
+        (cx - 7.0, cy + 3.5),
+        (cx - 7.0, cy - 1.5),
+    ];
+    unsafe {
+        // Dark contrast halo for legibility on bright wallpapers.
+        brush.SetColor(&D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.65,
+        });
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            rt.DrawLine(
+                Vector2::new(a.0, a.1),
+                Vector2::new(b.0, b.1),
+                &brush_ref,
+                2.8,
+                None,
+            );
+        }
+        // Colored gamepad outline + D-pad + action dots.
+        brush.SetColor(&D2D1_COLOR_F {
+            r: color.0,
+            g: color.1,
+            b: color.2,
+            a: 0.95,
+        });
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            rt.DrawLine(
+                Vector2::new(a.0, a.1),
+                Vector2::new(b.0, b.1),
+                &brush_ref,
+                1.4,
+                None,
+            );
+        }
+        // D-pad cross on the left side.
+        rt.DrawLine(
+            Vector2::new(cx - 5.2, cy - 0.5),
+            Vector2::new(cx - 2.2, cy - 0.5),
+            &brush_ref,
+            1.2,
+            None,
+        );
+        rt.DrawLine(
+            Vector2::new(cx - 3.7, cy - 2.0),
+            Vector2::new(cx - 3.7, cy + 1.0),
+            &brush_ref,
+            1.2,
+            None,
+        );
+        // Two tiny action buttons on the right side.
+        rt.DrawLine(
+            Vector2::new(cx + 2.4, cy - 1.4),
+            Vector2::new(cx + 3.6, cy - 1.4),
+            &brush_ref,
+            1.5,
+            None,
+        );
+        rt.DrawLine(
+            Vector2::new(cx + 4.0, cy + 0.2),
+            Vector2::new(cx + 5.2, cy + 0.2),
+            &brush_ref,
+            1.5,
+            None,
+        );
+    }
+    Ok(())
+}
+
+/// Subtle circular dock halo drawn behind a parked in-game cursor (issue 012).
+fn draw_park_halo(
+    rt: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    x: f32,
+    y: f32,
+    color: (f32, f32, f32),
+) -> Result<(), OverlayError> {
+    let brush_ref: ID2D1Brush = brush.cast()?;
+    let cx = x + 6.0;
+    let cy = y + 8.0;
+    let radius = 20.0;
+    let segs = 16usize;
+    unsafe {
+        brush.SetColor(&D2D1_COLOR_F {
+            r: color.0,
+            g: color.1,
+            b: color.2,
+            a: 0.22,
+        });
+        for i in 0..segs {
+            let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+            rt.DrawLine(
+                Vector2::new(cx + radius * a0.cos(), cy + radius * a0.sin()),
+                Vector2::new(cx + radius * a1.cos(), cy + radius * a1.sin()),
+                &brush_ref,
+                1.5,
+                None,
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Draw the bad-link X (two stroked segments) beside a stale peer cursor —
 /// the game-style "connection lost" mark (issue 006). `alpha` is the
@@ -857,6 +995,282 @@ fn draw_sandbox_bot(
     Ok(())
 }
 
+/// Draw the dev-only netcode diagnostic & A/B overlay (`--net-debug`):
+/// - crisp white real hardware cursor trajectory,
+/// - phase-colored peer/mirror trajectory (green-cyan = interp, orange = predict, violet = freeze),
+/// - red deviation whiskers connecting mirror trail to nearest point on the real path,
+/// - vivid red snap/teleport flash lines,
+/// - subtle sync dots and dashed error vector,
+/// - compact dark-backed A/B telemetry HUD on the primary monitor.
+#[cfg(feature = "dev")]
+fn draw_net_debug(
+    renderer: &mut DCompRenderer,
+    rt: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    dash: &ID2D1StrokeStyle,
+    round: &ID2D1StrokeStyle,
+    debug: &NetDebugOverlay,
+) -> Result<(), OverlayError> {
+    let brush_ref: ID2D1Brush = brush.cast()?;
+    let ox = renderer.origin.0 as f32;
+    let oy = renderer.origin.1 as f32;
+    let w = renderer.width;
+    let h = renderer.height;
+
+    unsafe {
+        // 1. Real local hardware cursor trajectory (crisp white reference curve).
+        for seg in &debug.local_segments {
+            let ax = seg.ax - ox;
+            let ay = seg.ay - oy;
+            let bx = seg.bx - ox;
+            let by = seg.by - oy;
+            if segment_outside(ax, ay, bx, by, w, h) {
+                continue;
+            }
+            brush.SetColor(&D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.85 * seg.alpha,
+            });
+            rt.DrawLine(
+                Vector2::new(ax, ay),
+                Vector2::new(bx, by),
+                &brush_ref,
+                2.0,
+                Some(round),
+            );
+        }
+
+        // 2. Peer/mirror trajectory colored by playback mode.
+        for seg in &debug.trail_segments {
+            let ax = seg.ax - ox;
+            let ay = seg.ay - oy;
+            let bx = seg.bx - ox;
+            let by = seg.by - oy;
+            if segment_outside(ax, ay, bx, by, w, h) {
+                continue;
+            }
+            let (rgb, width, halo) = match seg.mode {
+                PlaybackMode::Warmup | PlaybackMode::Interp => ((0.10, 0.95, 0.60), 2.4, false),
+                PlaybackMode::Predict => ((1.0, 0.55, 0.05), 3.4, true),
+                PlaybackMode::Freeze => ((0.76, 0.45, 1.0), 2.8, true),
+            };
+            if halo {
+                brush.SetColor(&rgb_color(rgb, 0.28 * seg.alpha));
+                rt.DrawLine(
+                    Vector2::new(ax, ay),
+                    Vector2::new(bx, by),
+                    &brush_ref,
+                    8.0,
+                    Some(round),
+                );
+            }
+            brush.SetColor(&rgb_color(rgb, 0.95 * seg.alpha));
+            rt.DrawLine(
+                Vector2::new(ax, ay),
+                Vector2::new(bx, by),
+                &brush_ref,
+                width,
+                Some(round),
+            );
+        }
+
+        // 3. Red spatial deviation whiskers (bridge mirror trail to nearest real-path point).
+        for w_seg in &debug.whiskers {
+            let ax = w_seg.ax - ox;
+            let ay = w_seg.ay - oy;
+            let bx = w_seg.bx - ox;
+            let by = w_seg.by - oy;
+            if segment_outside(ax, ay, bx, by, w, h) {
+                continue;
+            }
+            brush.SetColor(&D2D1_COLOR_F {
+                r: 1.0,
+                g: 0.16,
+                b: 0.22,
+                a: 0.72 * w_seg.alpha,
+            });
+            rt.DrawLine(
+                Vector2::new(ax, ay),
+                Vector2::new(bx, by),
+                &brush_ref,
+                1.6,
+                Some(round),
+            );
+        }
+
+        // 4. Error vectors (dashed line from local hardware cursor to peer cursor).
+        brush.SetColor(&D2D1_COLOR_F {
+            r: 1.0,
+            g: 0.96,
+            b: 0.65,
+            a: 0.40,
+        });
+        for vec in &debug.error_vectors {
+            let ax = vec.ax - ox;
+            let ay = vec.ay - oy;
+            let bx = vec.bx - ox;
+            let by = vec.by - oy;
+            if segment_outside(ax, ay, bx, by, w, h) {
+                continue;
+            }
+            rt.DrawLine(
+                Vector2::new(ax, ay),
+                Vector2::new(bx, by),
+                &brush_ref,
+                1.1,
+                Some(dash),
+            );
+        }
+
+        // 5. Raw received sync points (compact pale-cyan markers showing wire cadence).
+        for dot in &debug.sync_dots {
+            let x = dot.x - ox;
+            let y = dot.y - oy;
+            if x < -CULL_MARGIN
+                || y < -CULL_MARGIN
+                || x > w as f32 + CULL_MARGIN
+                || y > h as f32 + CULL_MARGIN
+            {
+                continue;
+            }
+            let inner = D2D1_ELLIPSE {
+                point: Vector2::new(x, y),
+                radiusX: 1.8,
+                radiusY: 1.8,
+            };
+            brush.SetColor(&D2D1_COLOR_F {
+                r: 0.75,
+                g: 0.98,
+                b: 1.0,
+                a: 0.75 * dot.alpha,
+            });
+            rt.FillEllipse(&inner, &brush_ref);
+        }
+
+        // 6. Red snap / teleport flashes (thick glowing jump vector + destination ring).
+        for snap in &debug.snaps {
+            let ax = snap.ax - ox;
+            let ay = snap.ay - oy;
+            let bx = snap.bx - ox;
+            let by = snap.by - oy;
+            if segment_outside(ax, ay, bx, by, w, h) {
+                continue;
+            }
+            brush.SetColor(&D2D1_COLOR_F {
+                r: 1.0,
+                g: 0.12,
+                b: 0.18,
+                a: 0.38 * snap.alpha,
+            });
+            rt.DrawLine(
+                Vector2::new(ax, ay),
+                Vector2::new(bx, by),
+                &brush_ref,
+                11.0,
+                Some(round),
+            );
+            brush.SetColor(&D2D1_COLOR_F {
+                r: 1.0,
+                g: 0.16,
+                b: 0.22,
+                a: 1.0 * snap.alpha,
+            });
+            rt.DrawLine(
+                Vector2::new(ax, ay),
+                Vector2::new(bx, by),
+                &brush_ref,
+                3.4,
+                Some(round),
+            );
+            let ring = D2D1_ELLIPSE {
+                point: Vector2::new(bx, by),
+                radiusX: 8.5,
+                radiusY: 8.5,
+            };
+            rt.DrawEllipse(&ring, &brush_ref, 2.4, None);
+        }
+    }
+
+    // 7. Compact HUD panel on the primary monitor (top-left).
+    if debug.hud_origin == Some(renderer.origin) && !debug.hud_lines.is_empty() {
+        let mut bitmaps = Vec::with_capacity(debug.hud_lines.len());
+        let mut max_w = 0u32;
+        let mut total_h = 0u32;
+        let old_active = debug.mode == crate::netdebug::NetcodeMode::Old;
+        for (idx, line) in debug.hud_lines.iter().enumerate() {
+            let color = if idx == 0 {
+                if old_active {
+                    (1.0, 0.72, 0.25)
+                } else {
+                    (0.30, 0.96, 0.70)
+                }
+            } else if idx == 1 {
+                (0.75, 0.85, 0.95)
+            } else if line.starts_with("> NEW") {
+                (0.30, 0.96, 0.70)
+            } else if line.starts_with("> OLD") {
+                (1.0, 0.72, 0.25)
+            } else if line.ends_with("PREDICT") {
+                (1.0, 0.68, 0.20)
+            } else if line.ends_with("FREEZE") {
+                (0.85, 0.58, 1.0)
+            } else {
+                (0.94, 0.96, 1.0)
+            };
+            if let Some(tb) = renderer.text_pixels(line, color) {
+                max_w = max_w.max(tb.width);
+                total_h = total_h.saturating_add(tb.height + 4);
+                bitmaps.push(tb);
+            }
+        }
+        if !bitmaps.is_empty() {
+            let pad = 10.0f32;
+            let left = 16.0f32;
+            let top = 16.0f32;
+            let rect = D2D_RECT_F {
+                left,
+                top,
+                right: left + max_w as f32 + pad * 2.0,
+                bottom: top + total_h as f32 + pad * 2.0 - 4.0,
+            };
+            let border = if old_active {
+                D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 0.62,
+                    b: 0.15,
+                    a: 0.65,
+                }
+            } else {
+                D2D1_COLOR_F {
+                    r: 0.25,
+                    g: 0.90,
+                    b: 0.68,
+                    a: 0.55,
+                }
+            };
+            unsafe {
+                brush.SetColor(&D2D1_COLOR_F {
+                    r: 0.04,
+                    g: 0.05,
+                    b: 0.08,
+                    a: 0.84,
+                });
+                rt.FillRectangle(&rect, &brush_ref);
+                brush.SetColor(&border);
+                rt.DrawRectangle(&rect, &brush_ref, 1.4, None);
+            }
+            let mut y = top + pad;
+            for tb in &bitmaps {
+                draw_text_pixels(rt, tb, left + pad, y)?;
+                y += (tb.height + 4) as f32;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build a D2D color from a profile RGB tuple and alpha.
 fn rgb_color(rgb: (f32, f32, f32), a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -1228,6 +1642,14 @@ impl OverlayRenderer for DCompRenderer {
             if scene.capture_active {
                 draw_exit_button(&rt, &brush, self.width)?;
             }
+            // Dev-only netcode diagnostic overlay (`--net-debug`): trails,
+            // raw sync dots, snap flashes, error vector, and telemetry HUD.
+            #[cfg(feature = "dev")]
+            if let Some(debug) = &scene.net_debug {
+                let dash = self.gpu.sandbox_dash.clone();
+                let round = self.gpu.round_cap.clone();
+                draw_net_debug(self, &rt, &brush, &dash, &round, debug)?;
+            }
             for cursor in &scene.cursors {
                 let local_x = cursor.x - self.origin.0 as f32;
                 let local_y = cursor.y - self.origin.1 as f32;
@@ -1238,9 +1660,20 @@ impl OverlayRenderer for DCompRenderer {
                 {
                     continue;
                 }
+                if cursor.parked {
+                    draw_park_halo(&rt, &brush, local_x, local_y, cursor.color)?;
+                }
                 draw_arrow(&rt, &brush, local_x, local_y, cursor.color)?;
                 if let Some(alpha) = cursor.bad_link_alpha {
                     draw_bad_link(&rt, &brush, local_x, local_y, cursor.color, alpha)?;
+                }
+                if cursor.in_game {
+                    let extra = if cursor.bad_link_alpha.is_some() {
+                        12.0
+                    } else {
+                        0.0
+                    };
+                    draw_gamepad_badge(&rt, &brush, local_x, local_y, cursor.color, extra)?;
                 }
                 if let Some(phase) = cursor.click {
                     draw_click_ring(&rt, &brush, local_x, local_y, cursor.color, phase)?;
@@ -1273,6 +1706,762 @@ impl OverlayRenderer for DCompRenderer {
                     }
                 }
             }
+            // Opt-in top-left per-peer network stats HUD (todo 004).
+            if let Some(hud) = &scene.net_stats_hud {
+                if hud.origin == self.origin && !hud.lines.is_empty() {
+                    let mut rasters = Vec::with_capacity(hud.lines.len());
+                    let mut max_w = 0.0f32;
+                    let mut total_h = 0.0f32;
+                    for (text, color) in &hud.lines {
+                        if let Some(tb) = self.text_pixels(text, *color) {
+                            max_w = max_w.max(tb.width as f32);
+                            total_h += tb.height as f32 + 4.0;
+                            rasters.push(tb);
+                        }
+                    }
+                    if !rasters.is_empty() {
+                        let pad = 10.0f32;
+                        let x0 = 14.0f32;
+                        let y0 = 14.0f32;
+                        let rect = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                            left: x0,
+                            top: y0,
+                            right: x0 + max_w + pad * 2.0,
+                            bottom: y0 + total_h - 4.0 + pad * 2.0,
+                        };
+                        let brush_ref: ID2D1Brush = brush.cast()?;
+                        brush.SetColor(&D2D1_COLOR_F {
+                            r: 0.05,
+                            g: 0.06,
+                            b: 0.10,
+                            a: 0.72,
+                        });
+                        rt.FillRectangle(&rect, &brush_ref);
+                        brush.SetColor(&D2D1_COLOR_F {
+                            r: 0.55,
+                            g: 0.65,
+                            b: 0.85,
+                            a: 0.35,
+                        });
+                        rt.DrawRectangle(&rect, &brush_ref, 1.0, None);
+                        let mut cy = y0 + pad;
+                        for tb in &rasters {
+                            draw_text_pixels(&rt, tb, x0 + pad, cy)?;
+                            cy += tb.height as f32 + 4.0;
+                        }
+                    }
+                }
+            }
+            // Active room activity (lobby dwell-zone or Ping-Pong court, todos 007 + 008).
+            if let Some(act) = &scene.activity {
+                if act.origin == self.origin {
+                    let ox = self.origin.0 as f32;
+                    let oy = self.origin.1 as f32;
+                    let brush_ref: ID2D1Brush = brush.cast()?;
+                    match &act.view {
+                        crate::activity::ActivityView::Lobby {
+                            title,
+                            subtitle,
+                            join_zone,
+                            ..
+                        } => {
+                            let title_tb = self.text_pixels(title, (0.95, 0.97, 1.0));
+                            let sub_tb = self.text_pixels(subtitle, (0.72, 0.80, 0.92));
+                            if let (Some(t1), Some(t2)) = (title_tb, sub_tb) {
+                                let pad_x = 16.0f32;
+                                let pad_y = 10.0f32;
+                                let gap = 4.0f32;
+                                let box_w =
+                                    (t1.width.max(t2.width) as f32 + pad_x * 2.0).max(240.0);
+                                let box_h = t1.height as f32 + t2.height as f32 + gap + pad_y * 2.0;
+                                let x0 = (self.width as f32 - box_w) * 0.5;
+                                let y0 = 20.0f32;
+                                let rect = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                    left: x0,
+                                    top: y0,
+                                    right: x0 + box_w,
+                                    bottom: y0 + box_h,
+                                };
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 0.05,
+                                    g: 0.06,
+                                    b: 0.11,
+                                    a: 0.84,
+                                });
+                                rt.FillRectangle(&rect, &brush_ref);
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 0.45,
+                                    g: 0.85,
+                                    b: 1.0,
+                                    a: 0.65,
+                                });
+                                rt.DrawRectangle(&rect, &brush_ref, 1.2, None);
+                                draw_text_pixels(
+                                    &rt,
+                                    &t1,
+                                    x0 + (box_w - t1.width as f32) * 0.5,
+                                    y0 + pad_y,
+                                )?;
+                                draw_text_pixels(
+                                    &rt,
+                                    &t2,
+                                    x0 + (box_w - t2.width as f32) * 0.5,
+                                    y0 + pad_y + t1.height as f32 + gap,
+                                )?;
+                            }
+                            if let Some((zx, zy, zr, progress)) = *join_zone {
+                                draw_dwell_circle(
+                                    &rt,
+                                    &brush,
+                                    &brush_ref,
+                                    zx - ox,
+                                    zy - oy,
+                                    zr,
+                                    progress,
+                                    (0.45, 0.95, 0.72),
+                                );
+                                if let Some(lbl) = self.text_pixels("Войти", (0.96, 0.98, 1.0))
+                                {
+                                    draw_text_pixels(
+                                        &rt,
+                                        &lbl,
+                                        zx - ox - lbl.width as f32 * 0.5,
+                                        zy - oy - lbl.height as f32 * 0.5,
+                                    )?;
+                                }
+                            }
+                        }
+                        crate::activity::ActivityView::PingPong {
+                            court,
+                            score_host,
+                            score_guest,
+                            ball_x,
+                            ball_y,
+                            paddle_host_y,
+                            paddle_guest_y,
+                            banner,
+                            rematch_zone,
+                            ..
+                        } => {
+                            let cl = court.0 - ox;
+                            let ct = court.1 - oy;
+                            let cr = court.2 - ox;
+                            let cb = court.3 - oy;
+                            let cw = (cr - cl).max(1.0);
+                            let ch = (cb - ct).max(1.0);
+
+                            // Translucent dark court backdrop.
+                            let court_rect =
+                                windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                    left: cl,
+                                    top: ct,
+                                    right: cr,
+                                    bottom: cb,
+                                };
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 0.04,
+                                g: 0.05,
+                                b: 0.09,
+                                a: 0.54,
+                            });
+                            rt.FillRectangle(&court_rect, &brush_ref);
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 0.72,
+                                g: 0.84,
+                                b: 1.0,
+                                a: 0.42,
+                            });
+                            rt.DrawRectangle(&court_rect, &brush_ref, 1.5, None);
+
+                            // Center dashed net line.
+                            let mid_x = cl + cw * 0.5;
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 1.0,
+                                a: 0.22,
+                            });
+                            let dashes = 14;
+                            let seg_h = ch / (dashes as f32 * 2.0);
+                            for i in 0..dashes {
+                                let y0 = ct + (i as f32 * 2.0 + 0.5) * seg_h;
+                                let y1 = (y0 + seg_h).min(cb - 4.0);
+                                rt.DrawLine(
+                                    Vector2 { x: mid_x, y: y0 },
+                                    Vector2 { x: mid_x, y: y1 },
+                                    &brush_ref,
+                                    1.5,
+                                    None,
+                                );
+                            }
+
+                            // Scoreboard pill above top court border.
+                            let score_str = format!(
+                                "{}   {} : {}   {}",
+                                act.host_nick, score_host, score_guest, act.guest_nick
+                            );
+                            if let Some(sb) = self.text_pixels(&score_str, (0.96, 0.98, 1.0)) {
+                                let pad_x = 14.0f32;
+                                let pad_y = 6.0f32;
+                                let bw = sb.width as f32 + pad_x * 2.0;
+                                let bh = sb.height as f32 + pad_y * 2.0;
+                                let bx = mid_x - bw * 0.5;
+                                let by = (ct - bh - 10.0).max(8.0);
+                                let srect =
+                                    windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                        left: bx,
+                                        top: by,
+                                        right: bx + bw,
+                                        bottom: by + bh,
+                                    };
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 0.05,
+                                    g: 0.06,
+                                    b: 0.11,
+                                    a: 0.80,
+                                });
+                                rt.FillRectangle(&srect, &brush_ref);
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 0.72,
+                                    g: 0.84,
+                                    b: 1.0,
+                                    a: 0.35,
+                                });
+                                rt.DrawRectangle(&srect, &brush_ref, 1.0, None);
+                                draw_text_pixels(&rt, &sb, bx + pad_x, by + pad_y)?;
+                            }
+
+                            // Left (host) & right (guest) paddles with subtle glow.
+                            let pw = (crate::activity::PADDLE_HALF_W * 2.0 * cw).max(8.0);
+                            let ph = crate::activity::PADDLE_HALF_H * 2.0 * ch;
+                            let paddles = [
+                                (
+                                    cl + crate::activity::PADDLE_HOST_X * cw,
+                                    ct + paddle_host_y * ch,
+                                    act.host_color,
+                                ),
+                                (
+                                    cl + crate::activity::PADDLE_GUEST_X * cw,
+                                    ct + paddle_guest_y * ch,
+                                    act.guest_color,
+                                ),
+                            ];
+                            for (px, py, col) in paddles {
+                                let halo = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                    left: px - pw * 0.5 - 4.0,
+                                    top: py - ph * 0.5 - 4.0,
+                                    right: px + pw * 0.5 + 4.0,
+                                    bottom: py + ph * 0.5 + 4.0,
+                                };
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: col.0,
+                                    g: col.1,
+                                    b: col.2,
+                                    a: 0.28,
+                                });
+                                rt.FillRectangle(&halo, &brush_ref);
+                                let body = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                    left: px - pw * 0.5,
+                                    top: py - ph * 0.5,
+                                    right: px + pw * 0.5,
+                                    bottom: py + ph * 0.5,
+                                };
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: col.0,
+                                    g: col.1,
+                                    b: col.2,
+                                    a: 0.96,
+                                });
+                                rt.FillRectangle(&body, &brush_ref);
+                            }
+
+                            // Ball: subtle soft glow + crisp exact-hitbox core.
+                            let bx = cl + ball_x * cw;
+                            let by = ct + ball_y * ch;
+                            let br = (crate::activity::BALL_RADIUS_Y * ch).max(6.0);
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 0.70,
+                                g: 0.92,
+                                b: 1.0,
+                                a: 0.06,
+                            });
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2 { x: bx, y: by },
+                                    radiusX: br * 1.45,
+                                    radiusY: br * 1.45,
+                                },
+                                &brush_ref,
+                            );
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 0.78,
+                                g: 0.94,
+                                b: 1.0,
+                                a: 0.14,
+                            });
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2 { x: bx, y: by },
+                                    radiusX: br * 1.22,
+                                    radiusY: br * 1.22,
+                                },
+                                &brush_ref,
+                            );
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 0.98,
+                                g: 0.99,
+                                b: 1.0,
+                                a: 0.98,
+                            });
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2 { x: bx, y: by },
+                                    radiusX: br,
+                                    radiusY: br,
+                                },
+                                &brush_ref,
+                            );
+
+                            // Center status banner (countdown / goal / winner).
+                            if let Some(text) = banner {
+                                if let Some(tb) = self.text_pixels(text, (1.0, 0.98, 0.92)) {
+                                    let pad_x = 18.0f32;
+                                    let pad_y = 8.0f32;
+                                    let bw = tb.width as f32 + pad_x * 2.0;
+                                    let bh = tb.height as f32 + pad_y * 2.0;
+                                    let rx = mid_x - bw * 0.5;
+                                    let ry = ct + ch * 0.34 - bh * 0.5;
+                                    let brect =
+                                        windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                            left: rx,
+                                            top: ry,
+                                            right: rx + bw,
+                                            bottom: ry + bh,
+                                        };
+                                    brush.SetColor(&D2D1_COLOR_F {
+                                        r: 0.05,
+                                        g: 0.06,
+                                        b: 0.12,
+                                        a: 0.86,
+                                    });
+                                    rt.FillRectangle(&brect, &brush_ref);
+                                    brush.SetColor(&D2D1_COLOR_F {
+                                        r: 0.95,
+                                        g: 0.85,
+                                        b: 0.45,
+                                        a: 0.72,
+                                    });
+                                    rt.DrawRectangle(&brect, &brush_ref, 1.2, None);
+                                    draw_text_pixels(&rt, &tb, rx + pad_x, ry + pad_y)?;
+                                }
+                            }
+
+                            // Post-match rematch dwell circle.
+                            if let Some((zx, zy, zr, progress, label)) = rematch_zone {
+                                draw_dwell_circle(
+                                    &rt,
+                                    &brush,
+                                    &brush_ref,
+                                    zx - ox,
+                                    zy - oy,
+                                    *zr,
+                                    *progress,
+                                    (0.55, 0.96, 0.72),
+                                );
+                                if let Some(lbl) = self.text_pixels(label, (0.96, 0.98, 1.0)) {
+                                    draw_text_pixels(
+                                        &rt,
+                                        &lbl,
+                                        zx - ox - lbl.width as f32 * 0.5,
+                                        zy - oy - lbl.height as f32 * 0.5,
+                                    )?;
+                                }
+                            }
+                        }
+                        crate::activity::ActivityView::Billiards(bv) => {
+                            let tl = bv.table.0 - ox;
+                            let tt = bv.table.1 - oy;
+                            let tr = bv.table.2 - ox;
+                            let tb = bv.table.3 - oy;
+                            let tw = (tr - tl).max(1.0);
+                            let th = (tb - tt).max(1.0);
+                            let mid_x = tl + tw * 0.5;
+                            let rail = (th * 0.04).clamp(10.0, 20.0);
+
+                            // Outer warm wood/slate rail frame.
+                            let outer = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                left: tl - rail,
+                                top: tt - rail,
+                                right: tr + rail,
+                                bottom: tb + rail,
+                            };
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 0.16,
+                                g: 0.11,
+                                b: 0.08,
+                                a: 0.88,
+                            });
+                            rt.FillRectangle(&outer, &brush_ref);
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 0.78,
+                                g: 0.62,
+                                b: 0.36,
+                                a: 0.55,
+                            });
+                            rt.DrawRectangle(&outer, &brush_ref, 1.5, None);
+
+                            // Translucent emerald felt surface.
+                            let felt = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                left: tl,
+                                top: tt,
+                                right: tr,
+                                bottom: tb,
+                            };
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 0.04,
+                                g: 0.24,
+                                b: 0.16,
+                                a: 0.74,
+                            });
+                            rt.FillRectangle(&felt, &brush_ref);
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 0.25,
+                                g: 0.72,
+                                b: 0.48,
+                                a: 0.42,
+                            });
+                            rt.DrawRectangle(&felt, &brush_ref, 1.5, None);
+
+                            // Baulk line (subtle vertical guide at cue spot).
+                            let baulk_x = tl + (0.45 / crate::billiards::TABLE_ASPECT) * tw;
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 1.0,
+                                a: 0.12,
+                            });
+                            rt.DrawLine(
+                                Vector2 {
+                                    x: baulk_x,
+                                    y: tt + 4.0,
+                                },
+                                Vector2 {
+                                    x: baulk_x,
+                                    y: tb - 4.0,
+                                },
+                                &brush_ref,
+                                1.0,
+                                None,
+                            );
+
+                            // 6 pockets.
+                            let pr = (crate::billiards::POCKET_RADIUS * th).max(10.0);
+                            for &(px, py) in &crate::billiards::POCKETS {
+                                let sx = tl + (px / crate::billiards::TABLE_ASPECT) * tw;
+                                let sy = tt + py * th;
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 0.02,
+                                    g: 0.02,
+                                    b: 0.03,
+                                    a: 0.94,
+                                });
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { x: sx, y: sy },
+                                        radiusX: pr,
+                                        radiusY: pr,
+                                    },
+                                    &brush_ref,
+                                );
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 0.65,
+                                    g: 0.55,
+                                    b: 0.36,
+                                    a: 0.45,
+                                });
+                                rt.DrawEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { x: sx, y: sy },
+                                        radiusX: pr,
+                                        radiusY: pr,
+                                    },
+                                    &brush_ref,
+                                    1.2,
+                                    None,
+                                );
+                            }
+
+                            // Scoreboard + turn banner above table.
+                            let score_str = format!(
+                                "{}  {} : {}  {}   ·   {}",
+                                act.host_nick,
+                                bv.score_host,
+                                bv.score_guest,
+                                act.guest_nick,
+                                bv.banner
+                            );
+                            if let Some(sb) = self.text_pixels(&score_str, (0.96, 0.98, 1.0)) {
+                                let pad_x = 14.0f32;
+                                let pad_y = 6.0f32;
+                                let bw = sb.width as f32 + pad_x * 2.0;
+                                let bh = sb.height as f32 + pad_y * 2.0;
+                                let bx = mid_x - bw * 0.5;
+                                let by = (tt - rail - bh - 10.0).max(8.0);
+                                let srect =
+                                    windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                        left: bx,
+                                        top: by,
+                                        right: bx + bw,
+                                        bottom: by + bh,
+                                    };
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 0.05,
+                                    g: 0.06,
+                                    b: 0.11,
+                                    a: 0.84,
+                                });
+                                rt.FillRectangle(&srect, &brush_ref);
+                                let turn_col = if bv.turn == 1 {
+                                    act.host_color
+                                } else {
+                                    act.guest_color
+                                };
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: turn_col.0,
+                                    g: turn_col.1,
+                                    b: turn_col.2,
+                                    a: 0.65,
+                                });
+                                rt.DrawRectangle(&srect, &brush_ref, 1.2, None);
+                                draw_text_pixels(&rt, &sb, bx + pad_x, by + pad_y)?;
+                            }
+
+                            // Aim line + cue stick.
+                            let br = (crate::billiards::BALL_RADIUS * th).max(6.0);
+                            if let Some((angle, power)) = bv.aim {
+                                let (cbx_t, cby_t, cue_pocketed) = bv.balls[0];
+                                if !cue_pocketed {
+                                    let cbx = tl + (cbx_t / crate::billiards::TABLE_ASPECT) * tw;
+                                    let cby = tt + cby_t * th;
+                                    let dir_x = angle.cos();
+                                    let dir_y = angle.sin();
+                                    let aim_len = (0.25 + power * 0.65) * th;
+                                    // Dashed forward aim guide.
+                                    brush.SetColor(&D2D1_COLOR_F {
+                                        r: 1.0,
+                                        g: 1.0,
+                                        b: 1.0,
+                                        a: 0.55,
+                                    });
+                                    let steps = 8;
+                                    for s in 0..steps {
+                                        let t0 = br * 1.3 + (s as f32 / steps as f32) * aim_len;
+                                        let t1 = t0 + (aim_len / steps as f32) * 0.55;
+                                        rt.DrawLine(
+                                            Vector2 {
+                                                x: cbx + dir_x * t0,
+                                                y: cby + dir_y * t0,
+                                            },
+                                            Vector2 {
+                                                x: cbx + dir_x * t1,
+                                                y: cby + dir_y * t1,
+                                            },
+                                            &brush_ref,
+                                            1.6,
+                                            None,
+                                        );
+                                    }
+                                    // Cue stick pulled back behind cue ball.
+                                    let pullback = br * 1.4 + power * 42.0;
+                                    let cue_len = 135.0f32;
+                                    let tip_x = cbx - dir_x * pullback;
+                                    let tip_y = cby - dir_y * pullback;
+                                    let butt_x = tip_x - dir_x * cue_len;
+                                    let butt_y = tip_y - dir_y * cue_len;
+                                    brush.SetColor(&D2D1_COLOR_F {
+                                        r: 0.88,
+                                        g: 0.72,
+                                        b: 0.48,
+                                        a: 0.94,
+                                    });
+                                    rt.DrawLine(
+                                        Vector2 { x: tip_x, y: tip_y },
+                                        Vector2 {
+                                            x: butt_x,
+                                            y: butt_y,
+                                        },
+                                        &brush_ref,
+                                        4.2,
+                                        None,
+                                    );
+                                }
+                            }
+
+                            // 10 balls (0 = white cue ball, 1..9 = colorful object balls).
+                            for (idx, &(bx_t, by_t, pocketed)) in bv.balls.iter().enumerate() {
+                                if pocketed {
+                                    continue;
+                                }
+                                let sx = tl + (bx_t / crate::billiards::TABLE_ASPECT) * tw;
+                                let sy = tt + by_t * th;
+                                // Subtle contact shadow.
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 0.0,
+                                    g: 0.0,
+                                    b: 0.0,
+                                    a: 0.35,
+                                });
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 {
+                                            x: sx + 2.0,
+                                            y: sy + 2.5,
+                                        },
+                                        radiusX: br,
+                                        radiusY: br,
+                                    },
+                                    &brush_ref,
+                                );
+                                let col = crate::billiards::ball_color(idx);
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: col.0,
+                                    g: col.1,
+                                    b: col.2,
+                                    a: 0.98,
+                                });
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { x: sx, y: sy },
+                                        radiusX: br,
+                                        radiusY: br,
+                                    },
+                                    &brush_ref,
+                                );
+                                // Specular highlight dot.
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 1.0,
+                                    g: 1.0,
+                                    b: 1.0,
+                                    a: 0.55,
+                                });
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 {
+                                            x: sx - br * 0.3,
+                                            y: sy - br * 0.3,
+                                        },
+                                        radiusX: br * 0.28,
+                                        radiusY: br * 0.28,
+                                    },
+                                    &brush_ref,
+                                );
+                            }
+
+                            // Post-match rematch dwell circle.
+                            if let Some((zx, zy, zr, progress, label)) = &bv.rematch_zone {
+                                draw_dwell_circle(
+                                    &rt,
+                                    &brush,
+                                    &brush_ref,
+                                    zx - ox,
+                                    zy - oy,
+                                    *zr,
+                                    *progress,
+                                    (0.55, 0.96, 0.72),
+                                );
+                                if let Some(lbl) = self.text_pixels(label, (0.96, 0.98, 1.0)) {
+                                    draw_text_pixels(
+                                        &rt,
+                                        &lbl,
+                                        zx - ox - lbl.width as f32 * 0.5,
+                                        zy - oy - lbl.height as f32 * 0.5,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Bottom-right overlay toast notification (e.g. update download progress).
+            if let Some(toast) = &scene.toast {
+                if toast.origin == self.origin && !toast.text.is_empty() {
+                    if let Some(tb) = self.text_pixels(&toast.text, (0.94, 0.96, 1.0)) {
+                        let pad_x = 14.0f32;
+                        let pad_y = 10.0f32;
+                        let bar_h = if toast.progress.is_some() { 5.0 } else { 0.0 };
+                        let bar_gap = if toast.progress.is_some() { 8.0 } else { 0.0 };
+                        let min_w = if toast.progress.is_some() {
+                            220.0f32
+                        } else {
+                            160.0f32
+                        };
+                        let box_w = (tb.width as f32 + pad_x * 2.0).max(min_w);
+                        let box_h = tb.height as f32 + pad_y * 2.0 + bar_gap + bar_h;
+                        let x1 = (self.width as f32 - 18.0).max(box_w + 8.0);
+                        let y1 = (self.height as f32 - 62.0).max(box_h + 8.0);
+                        let x0 = x1 - box_w;
+                        let y0 = y1 - box_h;
+                        let rect = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                            left: x0,
+                            top: y0,
+                            right: x1,
+                            bottom: y1,
+                        };
+                        let brush_ref: ID2D1Brush = brush.cast()?;
+                        brush.SetColor(&D2D1_COLOR_F {
+                            r: 0.05,
+                            g: 0.06,
+                            b: 0.10,
+                            a: 0.82,
+                        });
+                        rt.FillRectangle(&rect, &brush_ref);
+                        brush.SetColor(&D2D1_COLOR_F {
+                            r: toast.accent.0,
+                            g: toast.accent.1,
+                            b: toast.accent.2,
+                            a: 0.55,
+                        });
+                        rt.DrawRectangle(&rect, &brush_ref, 1.0, None);
+                        draw_text_pixels(&rt, &tb, x0 + pad_x, y0 + pad_y)?;
+                        if let Some(progress) = toast.progress {
+                            let p = progress.clamp(0.0, 1.0);
+                            let track_x0 = x0 + pad_x;
+                            let track_x1 = x1 - pad_x;
+                            let track_y0 = y0 + pad_y + tb.height as f32 + bar_gap;
+                            let track_y1 = track_y0 + bar_h;
+                            let track = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                left: track_x0,
+                                top: track_y0,
+                                right: track_x1,
+                                bottom: track_y1,
+                            };
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 1.0,
+                                a: 0.14,
+                            });
+                            rt.FillRectangle(&track, &brush_ref);
+                            let fill_w = (track_x1 - track_x0) * p;
+                            if fill_w > 0.5 {
+                                let fill = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                    left: track_x0,
+                                    top: track_y0,
+                                    right: track_x0 + fill_w,
+                                    bottom: track_y1,
+                                };
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: toast.accent.0,
+                                    g: toast.accent.1,
+                                    b: toast.accent.2,
+                                    a: 0.95,
+                                });
+                                rt.FillRectangle(&fill, &brush_ref);
+                            }
+                        }
+                    }
+                }
+            }
         }
         unsafe {
             self.surface
@@ -1284,6 +2473,87 @@ impl OverlayRenderer for DCompRenderer {
                 .map_err(|err| OverlayError::Msg(format!("DComp commit: {err}")))?;
         }
         Ok(())
+    }
+}
+
+/// Draw a dwell-to-confirm circle with a smooth radial progress ring (0..=1).
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_dwell_circle(
+    rt: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    brush_ref: &ID2D1Brush,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    progress: f32,
+    accent: (f32, f32, f32),
+) {
+    let p = progress.clamp(0.0, 1.0);
+    // Dark translucent center disc.
+    brush.SetColor(&D2D1_COLOR_F {
+        r: 0.05,
+        g: 0.07,
+        b: 0.12,
+        a: 0.78 + p * 0.14,
+    });
+    rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: Vector2 { x: cx, y: cy },
+            radiusX: radius,
+            radiusY: radius,
+        },
+        brush_ref,
+    );
+    // Subtle outer guide ring.
+    brush.SetColor(&D2D1_COLOR_F {
+        r: accent.0,
+        g: accent.1,
+        b: accent.2,
+        a: 0.32,
+    });
+    rt.DrawEllipse(
+        &D2D1_ELLIPSE {
+            point: Vector2 { x: cx, y: cy },
+            radiusX: radius,
+            radiusY: radius,
+        },
+        brush_ref,
+        2.0,
+        None,
+    );
+    // Progress arc (starts at 12 o'clock, sweeps clockwise).
+    if p > 0.005 {
+        const STEPS: usize = 36;
+        let lit_steps = ((p * STEPS as f32).ceil() as usize).clamp(1, STEPS);
+        let arc_r = radius + 2.0;
+        brush.SetColor(&D2D1_COLOR_F {
+            r: accent.0,
+            g: accent.1,
+            b: accent.2,
+            a: 0.96,
+        });
+        for i in 0..lit_steps {
+            let a0 =
+                -std::f32::consts::FRAC_PI_2 + (i as f32 / STEPS as f32) * std::f32::consts::TAU;
+            let a1 = -std::f32::consts::FRAC_PI_2
+                + (((i + 1) as f32 / STEPS as f32).min(p)) * std::f32::consts::TAU;
+            if a1 <= a0 {
+                continue;
+            }
+            rt.DrawLine(
+                Vector2 {
+                    x: cx + arc_r * a0.cos(),
+                    y: cy + arc_r * a0.sin(),
+                },
+                Vector2 {
+                    x: cx + arc_r * a1.cos(),
+                    y: cy + arc_r * a1.sin(),
+                },
+                brush_ref,
+                3.5,
+                None,
+            );
+        }
     }
 }
 

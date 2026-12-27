@@ -32,6 +32,12 @@ pub struct SceneCursor {
     /// Idle time (ms) to show when the local cursor hovers this sleeping
     /// peer; `None` = no tooltip (stage-4 AFK hover).
     pub idle_ms: Option<u64>,
+    /// True while the peer is in an active game window (renders compact
+    /// gamepad badge beside the cursor, issue 012).
+    pub in_game: bool,
+    /// True while the peer's cursor is captured and parked in the bottom-right
+    /// corner (renders a subtle parking halo behind the cursor, issue 012).
+    pub parked: bool,
 }
 
 /// One membrane segment in scene space (virtual-screen physical px). The
@@ -179,6 +185,38 @@ pub struct SceneSandboxBot {
     pub y: f32,
 }
 
+/// Opt-in top-left per-peer network statistics HUD (todo 004).
+#[derive(Debug, Clone)]
+pub struct SceneNetStatsHud {
+    /// Target monitor origin (primary monitor top-left in virtual pixels).
+    pub origin: (i32, i32),
+    /// `(line_text, rgb_color)` rows rendered top-to-bottom.
+    pub lines: Vec<(String, (f32, f32, f32))>,
+}
+
+/// Bottom-right overlay toast notification (e.g. updater check/download progress).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneToast {
+    /// Target monitor origin (primary monitor top-left in virtual pixels).
+    pub origin: (i32, i32),
+    pub text: String,
+    /// Optional progress bar fill (`0.0..=1.0`).
+    pub progress: Option<f32>,
+    pub accent: (f32, f32, f32),
+}
+
+/// Active room activity overlay (lobby invite / Ping-Pong court, todos 007 + 008).
+#[derive(Debug, Clone)]
+pub struct SceneActivity {
+    /// Target monitor origin (primary monitor top-left in virtual pixels).
+    pub origin: (i32, i32),
+    pub view: crate::activity::ActivityView,
+    pub host_color: (f32, f32, f32),
+    pub guest_color: (f32, f32, f32),
+    pub host_nick: String,
+    pub guest_nick: String,
+}
+
 /// Everything the overlays draw for one frame.
 #[derive(Debug, Clone, Default)]
 pub struct Scene {
@@ -194,6 +232,12 @@ pub struct Scene {
     /// Active capture mode: draws the on-screen exit button (stage 5.1 demo
     /// fix — the tray is unreachable while the overlay swallows clicks).
     pub capture_active: bool,
+    /// Opt-in per-peer network stats mini-HUD (top-left of primary, todo 004).
+    pub net_stats_hud: Option<SceneNetStatsHud>,
+    /// Bottom-right update notification toast (with optional download progress bar).
+    pub toast: Option<SceneToast>,
+    /// Active room activity overlay (lobby dwell-circle / Ping-Pong match).
+    pub activity: Option<SceneActivity>,
     /// Off-screen peer indicators (production peers + dev sandbox).
     pub indicators: Vec<SceneIndicator>,
     /// Membrane rupture ripples (peer viewport exit/enter + dev sandbox).
@@ -206,6 +250,10 @@ pub struct Scene {
     /// Dev-only sandbox debug stand: the bot marker.
     #[cfg(feature = "dev")]
     pub sandbox_bot: Option<SceneSandboxBot>,
+    /// Dev-only netcode diagnostic overlay (`--net-debug`): sync points,
+    /// phase-colored trajectory trail, red snap vectors, error line, and HUD.
+    #[cfg(feature = "dev")]
+    pub net_debug: Option<crate::netdebug::NetDebugOverlay>,
 }
 
 /// On-screen exit-capture button geometry (stage 5.1): top-right corner of

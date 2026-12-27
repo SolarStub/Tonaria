@@ -85,6 +85,102 @@ pub fn is_inside_any(rects: &[Rect], x: f32, y: f32) -> bool {
     })
 }
 
+/// Exit hysteresis margin (px) for production peer off-screen detection
+/// (issue 007): a peer currently inside a monitor must move strictly more
+/// than this distance beyond every monitor edge before transitioning to the
+/// off-screen indicator. Absorbs sub-pixel spatial rounding (`rel_y` scale
+/// 2048) and tiny edge-hit micro-overshoots; once off-screen, re-entry still
+/// triggers immediately at the exact monitor boundary (`0 px`).
+pub const OFFSCREEN_EXIT_MARGIN_PX: f32 = 8.0;
+
+/// Peer visibility classification with Schmitt-trigger exit hysteresis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PeerScreenState {
+    /// Draw as a normal cursor at `(x, y)` (clamped to the nearest monitor
+    /// edge when inside the exit hysteresis band).
+    Inside { x: f32, y: f32 },
+    /// Draw as an off-screen indicator on `nearest_rect`. `cursor_x`/`cursor_y`
+    /// carry the (optionally peer-layout-clamped) cursor coordinates for
+    /// aiming the directional arrow accurately.
+    Outside {
+        nearest_rect: Rect,
+        proj: ViewProjection,
+        out_dist: f32,
+        cursor_x: f32,
+        cursor_y: f32,
+    },
+}
+
+/// Clamp `(x, y)` to the nearest point inside `rects` (returns `(x, y)`
+/// unchanged when already inside any rect or when `rects` is empty). Pure.
+pub fn clamp_to_monitors(rects: &[Rect], x: f32, y: f32) -> (f32, f32) {
+    match project_to_monitors(rects, x, y) {
+        None => (x, y),
+        Some((_, proj, _)) => (proj.anchor_x, proj.anchor_y),
+    }
+}
+
+/// Classify a peer's virtual-screen position `(x, y)` against `my_rects`,
+/// honoring the peer's physical monitor topology `peer_rects` when known
+/// (issues 007 + 009):
+/// - First clamps `(x, y)` to `peer_rects` (when `Some` and non-empty), since
+///   the peer's OS cursor physically cannot exist outside their own monitors.
+///   Any overshoot/noise past a hard outer wall where the peer has no screen
+///   therefore clamps cleanly onto their boundary and can never trigger a
+///   spurious off-screen indicator.
+/// - Then runs [`classify_peer_offscreen`] with Schmitt-trigger exit
+///   hysteresis (`OFFSCREEN_EXIT_MARGIN_PX`), absorbing fixed-point rounding
+///   overhangs and serving as fallback when `peer_rects` is not yet known.
+///
+/// Pure + unit-tested.
+pub fn classify_peer_offscreen_with_layout(
+    my_rects: &[Rect],
+    peer_rects: Option<&[Rect]>,
+    x: f32,
+    y: f32,
+    was_inside: Option<bool>,
+) -> PeerScreenState {
+    let (cx, cy) = match peer_rects {
+        Some(prects) if !prects.is_empty() => clamp_to_monitors(prects, x, y),
+        _ => (x, y),
+    };
+    classify_peer_offscreen(my_rects, cx, cy, was_inside)
+}
+
+/// Classify a peer's virtual-screen position `(x, y)` against `rects` using
+/// Schmitt-trigger hysteresis:
+/// - Inside any monitor -> `Inside { x, y }`.
+/// - Outside every monitor, when previously inside (`was_inside != Some(false)`)
+///   and within `<= OFFSCREEN_EXIT_MARGIN_PX` of the nearest edge -> stays
+///   `Inside` clamped onto that edge (no spurious pop-in + retract on
+///   top/bottom edge strikes; issue 007).
+/// - Otherwise -> `Outside { nearest_rect, proj, out_dist }`.
+///
+/// Pure + unit-tested.
+pub fn classify_peer_offscreen(
+    rects: &[Rect],
+    x: f32,
+    y: f32,
+    was_inside: Option<bool>,
+) -> PeerScreenState {
+    let Some((nearest_rect, proj, out_dist)) = project_to_monitors(rects, x, y) else {
+        return PeerScreenState::Inside { x, y };
+    };
+    if was_inside != Some(false) && out_dist <= OFFSCREEN_EXIT_MARGIN_PX {
+        return PeerScreenState::Inside {
+            x: proj.anchor_x,
+            y: proj.anchor_y,
+        };
+    }
+    PeerScreenState::Outside {
+        nearest_rect,
+        proj,
+        out_dist,
+        cursor_x: x,
+        cursor_y: y,
+    }
+}
+
 /// Project an off-screen point `(x, y)` onto the nearest monitor in `rects`.
 ///
 /// Returns `None` when `(x, y)` is inside any monitor rect (or `rects` is
@@ -325,7 +421,6 @@ pub fn appearance_scale(t: f32) -> f32 {
 #[derive(Debug, Clone, Copy)]
 pub enum DropletKind {
     /// Inertia + drag; `vx`/`vy` is the launch velocity (px/s).
-    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     Fly { vx: f32, vy: f32 },
     /// Eased lerp `from` -> `to` over the life.
     Retract { from: (f32, f32), to: (f32, f32) },
@@ -345,7 +440,6 @@ pub struct Droplet {
 impl Droplet {
     /// A seam-ejection droplet: spawns at `pos`, launches along unit `dir` at
     /// [`DROP_LAUNCH_PX_S`], lives [`DROP_LIFE_MS`].
-    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     pub fn fly(pos: (f32, f32), dir: (f32, f32), start_ms: u64) -> Self {
         Self {
             x: pos.0,
@@ -634,5 +728,214 @@ mod tests {
 
         let degenerate = Droplet::retract((5.0, 5.0), (5.0, 5.0), 0);
         assert_eq!(droplet_direction(&degenerate), (1.0, 0.0));
+    }
+
+    #[test]
+    fn classify_peer_offscreen_suppresses_tiny_edge_overshoots_via_hysteresis() {
+        let monitors = [Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }];
+
+        // Coming from inside: <= 8 px past top/bottom edge stays Inside clamped to edge (issue 007).
+        assert_eq!(
+            classify_peer_offscreen(&monitors, 500.0, -5.0, Some(true)),
+            PeerScreenState::Inside { x: 500.0, y: 0.0 }
+        );
+        assert_eq!(
+            classify_peer_offscreen(&monitors, 500.0, 1088.0, Some(true)),
+            PeerScreenState::Inside {
+                x: 500.0,
+                y: 1080.0
+            }
+        );
+
+        // Truly past OFFSCREEN_EXIT_MARGIN_PX (> 8 px) transitions to Outside.
+        assert!(matches!(
+            classify_peer_offscreen(&monitors, 500.0, -9.0, Some(true)),
+            PeerScreenState::Outside {
+                proj: ViewProjection {
+                    edge: Some(ViewEdge::Top),
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // Once already Outside, staying at -3 px remains Outside (no flicker),
+        // and re-entering to y = 0 immediately returns Inside.
+        assert!(matches!(
+            classify_peer_offscreen(&monitors, 500.0, -3.0, Some(false)),
+            PeerScreenState::Outside { .. }
+        ));
+        assert_eq!(
+            classify_peer_offscreen(&monitors, 500.0, 0.0, Some(false)),
+            PeerScreenState::Inside { x: 500.0, y: 0.0 }
+        );
+
+        // First-frame spawn (`was_inside == None`): within 8 px stays Inside clamped;
+        // beyond 8 px starts Outside.
+        assert_eq!(
+            classify_peer_offscreen(&monitors, 500.0, -8.0, None),
+            PeerScreenState::Inside { x: 500.0, y: 0.0 }
+        );
+        assert!(matches!(
+            classify_peer_offscreen(&monitors, 500.0, -8.1, None),
+            PeerScreenState::Outside { .. }
+        ));
+
+        // Diagonal corner Euclidean distance: (-5, -5) has dist ~7.07 <= 8 (Inside clamped to corner),
+        // whereas (-6, -6) has dist ~8.49 > 8 (Outside Corner).
+        assert_eq!(
+            classify_peer_offscreen(&monitors, -5.0, -5.0, Some(true)),
+            PeerScreenState::Inside { x: 0.0, y: 0.0 }
+        );
+        assert!(matches!(
+            classify_peer_offscreen(&monitors, -6.0, -6.0, Some(true)),
+            PeerScreenState::Outside {
+                proj: ViewProjection {
+                    edge: Some(ViewEdge::Corner),
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // Multi-monitor notch: a point 5 px above the shorter secondary monitor
+        // stays clamped to that monitor's top edge rather than popping an indicator.
+        let notch_monitors = [
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            Rect {
+                left: -1280,
+                top: 200,
+                right: 0,
+                bottom: 1080,
+            },
+        ];
+        assert_eq!(
+            classify_peer_offscreen(&notch_monitors, -500.0, 195.0, Some(true)),
+            PeerScreenState::Inside {
+                x: -500.0,
+                y: 200.0
+            }
+        );
+    }
+
+    #[test]
+    fn classify_peer_offscreen_with_layout_blocks_impossible_walls_and_allows_real_transitions() {
+        let my_single = [Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }];
+        let peer_single = [Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }];
+        // Even a large 40 px overshoot past a hard wall where the peer has no
+        // monitor clamps to the wall and stays Inside (issue 007 fundamental fix).
+        assert_eq!(
+            classify_peer_offscreen_with_layout(
+                &my_single,
+                Some(&peer_single),
+                500.0,
+                -40.0,
+                Some(true),
+            ),
+            PeerScreenState::Inside { x: 500.0, y: 0.0 }
+        );
+        assert_eq!(
+            classify_peer_offscreen_with_layout(
+                &my_single,
+                Some(&peer_single),
+                500.0,
+                1140.0,
+                Some(true),
+            ),
+            PeerScreenState::Inside {
+                x: 500.0,
+                y: 1080.0
+            }
+        );
+
+        // Peer has a real 2nd monitor on the right (1920..3840):
+        // - Top/bottom/left remain hard walls -> clamped Inside.
+        // - Moving onto the right monitor -> real Outside transition on Right edge.
+        let peer_dual = [
+            peer_single[0],
+            Rect {
+                left: 1920,
+                top: 0,
+                right: 3840,
+                bottom: 1080,
+            },
+        ];
+        assert_eq!(
+            classify_peer_offscreen_with_layout(
+                &my_single,
+                Some(&peer_dual),
+                500.0,
+                -50.0,
+                Some(true),
+            ),
+            PeerScreenState::Inside { x: 500.0, y: 0.0 }
+        );
+        assert!(matches!(
+            classify_peer_offscreen_with_layout(
+                &my_single,
+                Some(&peer_dual),
+                2100.0,
+                500.0,
+                Some(true),
+            ),
+            PeerScreenState::Outside {
+                proj: ViewProjection {
+                    edge: Some(ViewEdge::Right),
+                    ..
+                },
+                ..
+            }
+        ));
+        // Overshoot above the peer's 2nd monitor clamps to y=0 (Right edge, not Corner).
+        assert!(matches!(
+            classify_peer_offscreen_with_layout(
+                &my_single,
+                Some(&peer_dual),
+                2100.0,
+                -40.0,
+                Some(false),
+            ),
+            PeerScreenState::Outside {
+                proj: ViewProjection {
+                    edge: Some(ViewEdge::Right),
+                    anchor_x: 1920.0,
+                    anchor_y: 0.0,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // Unknown peer layout (None) falls back to 8 px hysteresis.
+        assert!(matches!(
+            classify_peer_offscreen_with_layout(&my_single, None, 500.0, -40.0, Some(true)),
+            PeerScreenState::Outside {
+                proj: ViewProjection {
+                    edge: Some(ViewEdge::Top),
+                    ..
+                },
+                ..
+            }
+        ));
     }
 }

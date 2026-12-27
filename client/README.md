@@ -55,11 +55,16 @@ tonaria-client.exe --server 127.0.0.1:9000 --room ABCDEF --nick me --secret <64-
 ```
 
 Dev builds accept `--fake-peers` to simulate three animated cursors (runtime
-probe / visual checks); release builds compile the fake-peer mode out
-entirely (project-boundaries rule 3). Dev builds also accept `--sandbox` for
-the virtual 4:3 neighbor debug stand (pure local mode — no relay needed; its
-transition telemetry prints to stderr unconditionally while active; runtime
-gate: `tools/scripts/sandbox-probe.ps1`). Dev builds also honor
+probe / visual checks), `--sandbox` for the virtual 4:3 neighbor debug stand
+(pure local mode — no relay needed; runtime gate: `tools/scripts/sandbox-probe.ps1`),
+and `--net-debug` for the netcode diagnostic & live A/B overlay (white real
+hardware cursor trajectory vs green-cyan/orange mirror trajectory, red
+spatial-deviation whiskers connecting mirror points to the nearest point on
+the real path, red snap/teleport flashes, live `F9` switch between `NEW` and
+`OLD` legacy netcode, `F10` stats reset, and a throttled primary-monitor HUD
+with side-by-side A/B `avg/p95/max` path accuracy, lag, prediction %, and
+snap counts). Release builds compile all dev flags out entirely (project-boundaries
+rule 3). Dev builds also honor
 `TONARIA_FPS_LOG=1`:
 the render loop prints committed frames/s, ticks/s and average tick/DwmFlush
 cost to stderr every 2 s (issue-005 profiling aid; compiled out of release),
@@ -96,9 +101,9 @@ telemetry is compiled out of release builds.
   and a rejoined peer restarts seq at 1 — stale state would false-drop the
   first samples). Peers arrive from the net thread
   (core) and from dev fake peers through the same interpolation pipeline;
-  the local cursor is polled per tick and sent as event-driven POS
-  (> 2 px deadzone, movement capped at ~30 Hz, >= 150 ms keepalive while
-  still). AFK wiring (stage 4): the local `AfkMachine` is polled per tick;
+  the local cursor is polled per tick and sent via `PosSender` (adaptive
+  60/45/30 Hz by room size, slow-drift throttle, sharp turn/brake flush,
+  20 ms stop-confirmation flush, >= 150 ms keepalive while still). AFK wiring (stage 4): the local `AfkMachine` is polled per tick;
   on a sleep/wake edge the AFK frame is sent (and re-announced on
   PeerJoin/Joined so joiners see existing sleepers); per sleeping peer the
   app tracks the asleep-onset tick, renders the zZz phase and, when the
@@ -125,24 +130,27 @@ telemetry is compiled out of release builds.
   perpendicular-speed gate).
 - `src/offscreen.rs` — pure off-screen peer indicator and liquid-membrane
   mechanics (production, shared with `--sandbox`): single-rect and
-  multi-monitor projection (`project_to_monitors`), damped `inner_rect`
-  clamping (`indicator_position`, `smooth_anchor`), distance-sharpened compact
+  multi-monitor projection (`project_to_monitors`), Schmitt-trigger exit
+  hysteresis (`classify_peer_offscreen`, 8 px exit margin suppressing edge-hit
+  micro-overshoot pop/retract), damped `inner_rect` clamping (`indicator_position`, `smooth_anchor`), distance-sharpened compact
   triangular arrow (`arrow_shape`) + depth cue (`indicator_depth`), elastic
   pop-in (`appearance_scale`), edge rupture ripples (`edge_ripples`), and
   analytic flying/retracting droplets (`Droplet::fly` / `Droplet::retract`).
-- `src/toy.rs` — pure room ball (stage 5.1): fixed-step (8 ms) integrator
-  with drag, rest threshold, wall bounce and seam reflection; wire impulses
-  scale by `TOY_IMPULSE_SCALE`. Trajectories are chunk-rate independent
-  (deterministic across clients for the same impulse sequence).
-- `src/interp.rs` — pure adaptive interpolation buffer (core): 60-150 ms
-  playback delay by jitter EWMA, Catmull-Rom playback between samples
-  (lerp fallback at buffer edges/warm-up/cusps), dead reckoning capped at
-  200 ms then frozen at the cap-clamped position (a vanished peer stays
-  drawable), wrap-aware seq dedup, and the pure stale helpers
-  (`STALE_MS` 300 ms / `STALE_REMOVE_MS` 5 s thresholds and
-  `breathing_alpha` for the bad-link glyph). Fake and network peers share
-  the same buffered playback (zero-delay playback extrapolates along chords
-  and snaps per sample — visibly jerky; see issue 005).
+- `src/toy.rs` — pure room ball (stage 5.1 / issue 008): fixed-step (8 ms)
+  integrator with dt stall clamp (100 ms), drag, rest threshold, wall bounce,
+  seam reflection, smooth authoritative spatial reconciliation, and
+  primary-relative topology remap across display mode switches.
+- `src/interp.rs` — pure cursor netcode (core): `PosSender` (adaptive
+  60/45/30 Hz by room size, sharp turn/brake bypass, 20 ms stop-confirmation
+  flush) + `PeerMotion` (unwrapped sender `ts_ms` timeline, transit-delta
+  jitter EWMA immune to 150 ms keepalives, 36-150 ms adaptive playback delay,
+  Fritsch-Carlson monotone Hermite spline with zero overshoot, exponentially
+  damped dead reckoning capped at 80 ms with 35 ms tau then frozen, visual
+  discontinuity error blending via `ErrorBlender`, wrap-aware seq dedup, and
+  pure stale helpers `STALE_MS` 300 ms / `STALE_REMOVE_MS` 5 s /
+  `breathing_alpha`). Fake and network peers share the same buffered playback
+  (zero-delay playback extrapolates along chords and snaps per sample —
+  visibly jerky; see issue 005).
 - `src/net/mod.rs` — `NetEvent`/`NetCommand` enums + `--server/--room/--nick/
   --secret` parsing (all-or-nothing, English machine contract; secret is
   64 hex chars -> 32 bytes).
@@ -168,6 +176,13 @@ telemetry is compiled out of release builds.
   reliable contract (the pending-duplicate slot is a small queue — AFK and
   KNOCK duplicate windows can overlap); toy pushes are unreliable single
   sends (like POS). The `NetEvent` surface is unchanged for the UI thread.
+- `src/net/p2p.rs` — pure P2P direct-UDP routing & hole-punching state machine
+  (todo 005): tracks per-peer external + LAN candidates, authenticated
+  `PING`/`PONG` hole-punching & keepalive probes, RTT measurement, 3.5 s
+  timeout fallback to relay, and live `relay_only` override.
+- `src/netstats.rs` — pure per-peer network statistics tracker (todo 004):
+  rolling 2 s received Hz, EWMA RTT, active-path probe loss %, jitter, and
+  P2P/Relay route, formatted for the opt-in top-left HUD (zero cost when hidden).
 - `src/net/reconnect.rs` — pure reconnect policy: exponential backoff
   schedule (1 s doubling to a 30 s cap, reset on JOINED, no jitter) and the
   refused-reason retry predicate.
@@ -178,21 +193,42 @@ telemetry is compiled out of release builds.
 - `src/win/input.rs` — zero-hook cursor/button polling (`GetCursorPos` +
   `GetAsyncKeyState`) plus idle detection for AFK (`GetLastInputInfo` +
   `GetTickCount64`, mod-2^32 tick-wrap safe); WinAPI isolated here.
+- `src/activity.rs` — pure room "Activities" ("Дела") framework (`Idle ->
+  Lobby (dwell-to-join) -> Active -> Results/Rematch -> Cleanup`) and
+  authoritative Ping-Pong mini-game (normalized 16:9 court, virtual rail
+  paddles without `ClipCursor`, host fixed-step physics, guest hit-confirmation
+  lag compensation).
+- `src/billiards.rs` — pure Billiards (9-ball mini-pool) physics, turn/scratch
+  rules, full-primary-monitor aim + LMB click-only shot, and 55 B wire snapshots.
 - `src/afk.rs` — pure AFK state machine: 60 s threshold on the idle ms,
   edge-only transitions (Slept/Woke), unit-tested boundaries.
-- `src/config.rs` — `%APPDATA%\Tonaria\config.toml` flat TOML persistence
-  (path-traversal guarded) + `tonaria://<host:port>/<ROOM>/<hex-secret>`
+- `src/game.rs` — pure game / cursor-capture state machine (issue 012):
+  hysteresis filter turning zero-hook Win32 foreground/cursor signals into
+  `in_game` + `captured` `POS.flags` bits, plus bottom-right primary-monitor
+  parking slot layout.
+- `src/config.rs` — `%LOCALAPPDATA%\SolarStub\Tonaria\config.toml` flat TOML
+  persistence (path-traversal guarded) + `tonaria://<host:port>/<ROOM>/<hex-secret>`
   invite generator/parser (256-bit CSPRNG secret). CLI flags take precedence
   over `config.toml`.
-- `src/updater.rs` — background portable self-updater for
-  `potato2236/Tonaria` GitHub Releases (`stable`/`beta` channels, `latest.json`,
-  SHA-256 verification, atomic `.old.exe`/`.new.exe` swap + restart, silent
-  offline degradation).
+- `src/updater.rs` — background self-updater for `SolarStub/Tonaria` GitHub
+  Releases (`stable`/`beta` channels, `latest.json`, SHA-256 verification,
+  streaming download progress + bottom-right overlay toast, atomic
+  `.old.exe`/`.new.exe` swap + immediate restart, silent offline degradation
+  on startup).
+- `installer/tonaria.iss` — per-user Inno Setup installer (`TonariaSetup.exe`,
+  no UAC, installs to `%LOCALAPPDATA%\SolarStub\Tonaria` with Start Menu
+  shortcut and Windows Apps uninstall entry).
 - `src/color.rs` — pure deterministic session -> nick color (golden-angle
   hue, HSL 0.62/0.60, in-gamut and legible-luma tested).
 - `src/fakepeers.rs` — dev-only deterministic fake-peer simulation: human-like
   wanderers (brake-limited speed profile, micro-pauses between targets,
   occasional clicks) emitting ~30 Hz samples on a shared monotonic clock.
+- `src/netdebug.rs` — dev-only netcode diagnostic & A/B overlay state
+  (`--net-debug`, pure): tracks the local real hardware cursor polyline,
+  peer/mirror playback-mode trail, nearest-point spatial path error & red
+  deviation whiskers, snap/teleport detection, `F9`/`F10` live `NEW` vs `OLD`
+  (legacy) A/B switching with side-by-side `avg/p95/max` accuracy HUD
+  (compiled out of release builds).
 - `src/sandbox.rs` — dev-only virtual 4:3 neighbor debug stand (pure): the
   4:3 view rect (largest 4:3 fitting the primary, strictly centered),
   seam-crossing classification (strict path crossings) vs wall-contact
@@ -226,9 +262,12 @@ telemetry is compiled out of release builds.
 - `src/win/timing.rs` — `timeBeginPeriod(1)`: 1 ms system timer resolution so
   the loop's short waits are not rounded up to the default ~15.6 ms
   granularity (which capped the loop at ~37 Hz on a 165 Hz display).
-- `src/win/tray.rs` — tray-icon 0.28 with canonical 32x32 Tonaria icon: live
+- `src/win/tray.rs` — tray-icon 0.28 with canonical 32x32 Tonaria icon
+  running on a dedicated lightweight thread (`tonaria-tray`, issue 010) so
+  opening the modal context menu never stalls the main overlay loop; live
   status line, «Копировать инвайт», «Комната / ник…», «Перехват кликов»,
-  «Бета-обновления», «Проверить обновления», and «Выход».
+  «Статистика сети», «Только через сервер», «Бета-обновления»,
+  «Проверить обновления», and «Выход».
 - `src/win/dialog.rs` — compact native Win32 modal dialog for nick, server,
   creating a room (saves config + copies invite), or joining via `tonaria://`
   invite.
@@ -275,8 +314,8 @@ telemetry is compiled out of release builds.
 ## Inputs / outputs
 
 - Inputs: monitor topology from `EnumDisplayMonitors`; net flags
-  `--server/--room/--nick/--secret`; `--fake-peers` and `--sandbox` (dev
-  builds only); no config yet (stage 6).
+  `--server/--room/--nick/--secret` (or `%LOCALAPPDATA%\SolarStub\Tonaria\config.toml`);
+  `--fake-peers`, `--sandbox`, and `--net-debug` (dev builds only).
 - Outputs: one overlay window per monitor rendering peer cursors; tray icon.
 
 ## Known gaps (later increments)

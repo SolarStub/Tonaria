@@ -55,6 +55,27 @@ pub fn fixed_to_rel(val: i16) -> f32 {
     f32::from(val) / REL_SCALE
 }
 
+/// Fixed-point scale for spatial velocity relative to primary monitor height
+/// per second (`256 = 1.0` primary height / s, signed `i16` range `~±128` H/s).
+pub const VEL_SCALE: f32 = 256.0;
+
+/// Encode a spatial velocity (primary heights / s) into signed fixed-point
+/// `i16` using [`VEL_SCALE`]. Non-finite inputs map safely: `NaN -> 0`,
+/// `-inf -> i16::MIN`, `+inf -> i16::MAX`.
+pub fn vel_to_fixed(vel_heights_per_s: f32) -> i16 {
+    if vel_heights_per_s.is_nan() {
+        return 0;
+    }
+    let scaled = (vel_heights_per_s * VEL_SCALE).round();
+    scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+}
+
+/// Decode a signed fixed-point `i16` spatial velocity back to primary heights
+/// per second.
+pub fn fixed_to_vel(val: i16) -> f32 {
+    f32::from(val) / VEL_SCALE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +165,20 @@ mod tests {
         assert_eq!(rel_to_fixed(f32::INFINITY), i16::MAX);
         assert_eq!(rel_to_fixed(f32::NEG_INFINITY), i16::MIN);
         assert_eq!(rel_to_fixed(f32::NAN), 0);
+    }
+
+    #[test]
+    fn vel_fixed_round_trip_and_extremes() {
+        assert_eq!(vel_to_fixed(0.0), 0);
+        assert_eq!(fixed_to_vel(0), 0.0);
+        assert_eq!(vel_to_fixed(1.0), 256);
+        assert_eq!(fixed_to_vel(256), 1.0);
+        assert_eq!(vel_to_fixed(-1.5), -384);
+        assert_eq!(fixed_to_vel(-384), -1.5);
+        assert_eq!(vel_to_fixed(500.0), i16::MAX);
+        assert_eq!(vel_to_fixed(-500.0), i16::MIN);
+        assert_eq!(vel_to_fixed(f32::INFINITY), i16::MAX);
+        assert_eq!(vel_to_fixed(f32::NEG_INFINITY), i16::MIN);
+        assert_eq!(vel_to_fixed(f32::NAN), 0);
     }
 }

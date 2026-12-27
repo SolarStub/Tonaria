@@ -6,6 +6,7 @@
 //!
 //! Wire contract: `PROTOCOL.md` at the workspace root.
 
+pub mod p2p;
 mod reconnect;
 pub mod session;
 mod udp;
@@ -14,7 +15,7 @@ pub use udp::NetThread;
 
 use tonaria_protocol::aead::{parse_secret_hex, ROOM_SECRET_LEN};
 use tonaria_protocol::types::ROOM_CODE_LEN;
-use tonaria_protocol::PeerInfo;
+use tonaria_protocol::{PeerInfo, SpatialRect};
 
 /// Event delivered from the net thread to the UI thread.
 #[derive(Debug, Clone)]
@@ -30,15 +31,17 @@ pub enum NetEvent {
     /// A peer left the room.
     PeerLeave { session: u16 },
     /// Peer position: monitor-local normalized coords + signed fixed-point
-    /// spatial coords relative to sender primary + wire seq.
+    /// spatial coords relative to sender primary + wire seq + sender `ts_ms`.
     PeerPos {
         session: u16,
         monitor_idx: u8,
         x: u16,
         y: u16,
+        flags: u8,
         rel_x: i16,
         rel_y: i16,
         seq: u16,
+        ts_ms: u16,
     },
     /// Peer AFK state change (reliable/duplicate frame; the app dedups by
     /// `(session, seq)` like POS). `asleep` = the peer crossed the idle
@@ -49,21 +52,29 @@ pub enum NetEvent {
         seq: u16,
     },
     /// Peer membrane knock (reliable/duplicate frame; the app dedups by
-    /// `(session, seq)` like AFK). `impulse` = strike strength (0..=255).
+    /// `(session, seq)` like AFK). `impulse` = strike strength (0..=255),
+    /// `rel_x`/`rel_y` = spatial coords relative to sender primary.
     PeerKnock {
         session: u16,
         monitor_idx: u8,
         x: u16,
         y: u16,
         impulse: u8,
+        rel_x: i16,
+        rel_y: i16,
         seq: u16,
     },
-    /// Peer room-toy event (stage 5). Pushes are unreliable single sends;
-    /// grab/release are reliable (stage 5.2). `seq` carries the wire seq
-    /// for the reliable kinds' dedup.
-    #[allow(dead_code)] // 5.1: pushes consume only kind/toy/ix/iy; the rest
-    // serve the 5.2 reliable kinds (session/seq dedup, position for the
-    // held-toy visual).
+    /// Peer monitor layout in spatial coordinates (reliable/duplicate frame;
+    /// deduped by `(session, seq)`).
+    PeerLayout {
+        session: u16,
+        rects: Vec<SpatialRect>,
+        seq: u16,
+    },
+    /// Peer room-toy event (stage 5 / issue 008). Pushes and state snapshots
+    /// are unreliable single sends carrying authoritative spatial `(rel_x,
+    /// rel_y, vx, vy)`.
+    #[allow(dead_code)]
     PeerToy {
         session: u16,
         kind: u8,
@@ -73,6 +84,26 @@ pub enum NetEvent {
         y: u16,
         ix: i8,
         iy: i8,
+        rel_x: i16,
+        rel_y: i16,
+        vx: i16,
+        vy: i16,
+        seq: u16,
+    },
+    /// Peer link quality update from P2P/Relay probes (todos 004 + 005).
+    PeerLink {
+        session: u16,
+        direct: bool,
+        rtt_ms: Option<u32>,
+        loss_pct: Option<f32>,
+    },
+    /// Room activity lifecycle / state / input event (todo 008 + 007).
+    PeerActivity {
+        session: u16,
+        kind: u8,
+        op: u8,
+        match_id: u16,
+        data: Vec<u8>,
         seq: u16,
     },
     /// Join refused (fatal for this session).
@@ -104,20 +135,39 @@ pub enum NetCommand {
         x: u16,
         y: u16,
         impulse: u8,
+        rel_x: i16,
+        rel_y: i16,
     },
-    /// Send a toy push (unreliable single send, like POS).
-    ToyPush {
+    /// Send local monitor layout in spatial coordinates (reliable/duplicate).
+    Layout { rects: Vec<SpatialRect> },
+    /// Send a toy event (push or authoritative state snapshot; unreliable single send).
+    ToyEvent {
+        kind: u8,
         toy: u8,
         monitor_idx: u8,
         x: u16,
         y: u16,
         ix: i8,
         iy: i8,
+        rel_x: i16,
+        rel_y: i16,
+        vx: i16,
+        vy: i16,
+    },
+    /// Send a room activity frame (`reliable` = duplicate ~300 ms later).
+    Activity {
+        kind: u8,
+        op: u8,
+        match_id: u16,
+        data: Vec<u8>,
+        reliable: bool,
     },
     /// Sleep/resume resync (PROTOCOL.md "Reliability"): re-send the
     /// original HELLO so the relay replaces the member and reissues the
     /// session; the UI thread has already cleared its receive buffers.
     Resync,
+    /// Toggle relay-only mode live (true = disable P2P direct paths, todo 005).
+    SetRelayOnly(bool),
 }
 
 /// Parsed `--server/--room/--nick/--secret` connection options.
@@ -130,6 +180,8 @@ pub struct NetConfig {
     /// 256-bit room secret from the out-of-band invite (`PROTOCOL.md`
     /// "AEAD & room secret"); never sent on the wire.
     pub room_secret: [u8; ROOM_SECRET_LEN],
+    /// Force all traffic through the relay server (disables direct P2P).
+    pub relay_only: bool,
 }
 
 /// Validate a relay server address (`host:port`, either IP or DNS hostname)
@@ -180,7 +232,7 @@ pub fn parse_net_args(args: &[String]) -> Result<Option<NetConfig>, String> {
             "--wait-restart" => {}
             // Dev flags (compiled out of release builds; project-boundaries rule 3).
             #[cfg(feature = "dev")]
-            "--fake-peers" | "--sandbox" => {}
+            "--fake-peers" | "--sandbox" | "--net-debug" => {}
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -222,6 +274,7 @@ pub fn parse_net_args(args: &[String]) -> Result<Option<NetConfig>, String> {
         room,
         nick,
         room_secret,
+        relay_only: false,
     }))
 }
 
@@ -237,14 +290,21 @@ mod tests {
     fn no_flags_means_offline() {
         assert_eq!(parse_net_args(&args(&[])).expect("parse"), None);
         #[cfg(feature = "dev")]
-        assert_eq!(
-            parse_net_args(&args(&["--fake-peers"])).expect("parse"),
-            None
-        );
+        {
+            assert_eq!(
+                parse_net_args(&args(&["--fake-peers"])).expect("parse"),
+                None
+            );
+            assert_eq!(
+                parse_net_args(&args(&["--net-debug"])).expect("parse"),
+                None
+            );
+        }
         #[cfg(not(feature = "dev"))]
         {
             assert!(parse_net_args(&args(&["--fake-peers"])).is_err());
             assert!(parse_net_args(&args(&["--sandbox"])).is_err());
+            assert!(parse_net_args(&args(&["--net-debug"])).is_err());
         }
     }
 

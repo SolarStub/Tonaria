@@ -22,8 +22,9 @@ use crate::auth::normalize_room_code;
 /// A peer silent longer than this (ms) is swept out of its room.
 pub const HB_TIMEOUT_MS: u64 = 15_000;
 /// POS rate-limit window (ms) and the per-peer POS allowance inside it.
+/// Covers 60 Hz active cursor streaming plus immediate brake/turn flushes.
 pub const POS_RATE_WINDOW_MS: u64 = 1_000;
-pub const POS_RATE_LIMIT: u32 = 60;
+pub const POS_RATE_LIMIT: u32 = 120;
 
 /// One room member bound to a source address.
 #[derive(Debug, Clone)]
@@ -244,6 +245,11 @@ impl Registry {
 
         // JOINED snapshot for the joiner: every other member. The joiner's
         // own session travels in the frame header.
+        let existing_endpoints: Vec<(u16, SocketAddr)> = room
+            .peers
+            .iter()
+            .map(|peer| (peer.session, peer.addr))
+            .collect();
         let peers: Vec<PeerInfo> = room
             .peers
             .iter()
@@ -260,6 +266,21 @@ impl Registry {
             frame: Frame::Joined { peers },
         }));
 
+        // Share observed external UDP endpoints of existing peers with the
+        // joiner for P2P hole-punching (todo 005).
+        for (peer_session, peer_addr) in existing_endpoints {
+            let seq = room.next_server_seq();
+            actions.push(Action::ServerFrame(ServerFrame {
+                to_addrs: vec![sender_addr],
+                header_session: 0,
+                seq,
+                frame: Frame::PeerEndpoint {
+                    session: peer_session,
+                    addr: peer_addr,
+                },
+            }));
+        }
+
         room.peers.push(Peer {
             session,
             nick: nick.to_string(),
@@ -269,7 +290,7 @@ impl Registry {
             pos_count: 0,
         });
 
-        // PEER_JOIN to the existing members.
+        // PEER_JOIN + observed external endpoint to the existing members.
         let recipients: Vec<SocketAddr> = room
             .peers
             .iter()
@@ -279,12 +300,22 @@ impl Registry {
         if !recipients.is_empty() {
             let seq = room.next_server_seq();
             actions.push(Action::ServerFrame(ServerFrame {
-                to_addrs: recipients,
+                to_addrs: recipients.clone(),
                 header_session: 0,
                 seq,
                 frame: Frame::PeerJoin {
                     session,
                     nick: nick.to_string(),
+                },
+            }));
+            let ep_seq = room.next_server_seq();
+            actions.push(Action::ServerFrame(ServerFrame {
+                to_addrs: recipients,
+                header_session: 0,
+                seq: ep_seq,
+                frame: Frame::PeerEndpoint {
+                    session,
+                    addr: sender_addr,
                 },
             }));
         }
@@ -484,7 +515,7 @@ mod tests {
         assert!(matches!(&joined.frame, Frame::Joined { peers } if peers.is_empty()));
 
         let second = registry.handle_packet(addr(ADDR_BOB), &hello("ABCDEF", "bob"), 200);
-        assert_eq!(second.len(), 2);
+        assert_eq!(second.len(), 4);
         let bob_joined = expect_server_frame(&second[0]);
         assert_eq!(bob_joined.to_addrs, vec![addr(ADDR_BOB)]);
         assert_eq!(bob_joined.header_session, 2);
@@ -500,12 +531,30 @@ mod tests {
             }
             other => panic!("expected JOINED, got {other:?}"),
         }
-        let alice_notified = expect_server_frame(&second[1]);
+        let bob_gets_alice_ep = expect_server_frame(&second[1]);
+        assert_eq!(bob_gets_alice_ep.to_addrs, vec![addr(ADDR_BOB)]);
+        assert_eq!(
+            bob_gets_alice_ep.frame,
+            Frame::PeerEndpoint {
+                session: 1,
+                addr: addr(ADDR_ALICE),
+            }
+        );
+        let alice_notified = expect_server_frame(&second[2]);
         assert_eq!(alice_notified.to_addrs, vec![addr(ADDR_ALICE)]);
         assert!(matches!(
             &alice_notified.frame,
             Frame::PeerJoin { session: 2, nick } if nick == "bob"
         ));
+        let alice_gets_bob_ep = expect_server_frame(&second[3]);
+        assert_eq!(alice_gets_bob_ep.to_addrs, vec![addr(ADDR_ALICE)]);
+        assert_eq!(
+            alice_gets_bob_ep.frame,
+            Frame::PeerEndpoint {
+                session: 2,
+                addr: addr(ADDR_BOB),
+            }
+        );
         assert_eq!(registry.room_count(), 1);
         assert_eq!(registry.peer_count(), 2);
     }
@@ -687,19 +736,37 @@ mod tests {
 
         // Alice re-HELLOs (resync): old member replaced, sessions reissued.
         let actions = registry.handle_packet(addr(ADDR_ALICE), &hello("ABCDEF", "alice"), 1000);
-        assert_eq!(actions.len(), 3);
+        assert_eq!(actions.len(), 5);
         let leave = expect_server_frame(&actions[0]);
         assert_eq!(leave.to_addrs, vec![addr(ADDR_BOB)]);
         assert!(matches!(&leave.frame, Frame::PeerLeave { session: 1 }));
         let joined = expect_server_frame(&actions[1]);
         assert_eq!(joined.to_addrs, vec![addr(ADDR_ALICE)]);
         assert_eq!(joined.header_session, 3);
-        let join = expect_server_frame(&actions[2]);
+        let alice_gets_bob_ep = expect_server_frame(&actions[2]);
+        assert_eq!(alice_gets_bob_ep.to_addrs, vec![addr(ADDR_ALICE)]);
+        assert_eq!(
+            alice_gets_bob_ep.frame,
+            Frame::PeerEndpoint {
+                session: 2,
+                addr: addr(ADDR_BOB),
+            }
+        );
+        let join = expect_server_frame(&actions[3]);
         assert_eq!(join.to_addrs, vec![addr(ADDR_BOB)]);
         assert!(matches!(
             &join.frame,
             Frame::PeerJoin { session: 3, nick } if nick == "alice"
         ));
+        let bob_gets_alice_ep = expect_server_frame(&actions[4]);
+        assert_eq!(bob_gets_alice_ep.to_addrs, vec![addr(ADDR_BOB)]);
+        assert_eq!(
+            bob_gets_alice_ep.frame,
+            Frame::PeerEndpoint {
+                session: 3,
+                addr: addr(ADDR_ALICE),
+            }
+        );
         assert_eq!(registry.peer_count(), 2);
 
         // The old session no longer relays from alice's address.

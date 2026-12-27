@@ -11,7 +11,8 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
 };
 
 struct HandleGuard(*mut c_void);
@@ -32,6 +33,16 @@ fn wide_z(s: &str) -> Vec<u16> {
 
 /// Perform an HTTPS GET request and return the response body up to `max_bytes`.
 pub fn https_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    https_get_with_progress(url, max_bytes, |_, _| {})
+}
+
+/// Perform an HTTPS GET request, reporting `(downloaded_bytes, total_bytes)`
+/// after each chunk up to `max_bytes`.
+pub fn https_get_with_progress(
+    url: &str,
+    max_bytes: usize,
+    mut on_progress: impl FnMut(usize, Option<usize>),
+) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") {
         return Err("only https:// URLs are allowed".to_string());
     }
@@ -123,6 +134,25 @@ pub fn https_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
             return Err(format!("HTTP {status}"));
         }
 
+        let mut content_len: u32 = 0;
+        let mut content_len_size = std::mem::size_of::<u32>() as u32;
+        let total_bytes = if WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut content_len as *mut u32).cast()),
+            &mut content_len_size,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+            && content_len > 0
+        {
+            Some(content_len as usize)
+        } else {
+            None
+        };
+        on_progress(0, total_bytes);
+
         let mut body = Vec::new();
         loop {
             let mut avail: u32 = 0;
@@ -143,6 +173,7 @@ pub fn https_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
             if read == 0 {
                 break;
             }
+            on_progress(body.len(), total_bytes);
         }
         Ok(body)
     }

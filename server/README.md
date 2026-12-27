@@ -30,7 +30,8 @@ cargo run -p tonaria-server -- --bind 0.0.0.0:9000
   happens before any drop: an invalid code or a nick collision in the target
   room is refused without ejecting the existing binding; only a valid
   re-HELLO replaces the old member (sleep/resume resync path).
-- Rate limit: at most 60 POS packets per second per peer (excess dropped).
+- Rate limit: at most 120 POS packets per second per peer (excess dropped;
+  covers 60 Hz active motion plus immediate brake/turn flushes).
   Room cap: 16 members.
 - REFUSED reasons: 1 bad room code, 2 protocol version, 3 nick taken,
   4 room full (see `PROTOCOL.md`).

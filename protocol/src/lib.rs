@@ -16,4 +16,4 @@ pub mod normalize;
 pub mod types;
 
 pub use frame::{decode_frame, encode_frame, Frame, Header, ProtocolError};
-pub use types::PeerInfo;
+pub use types::{PeerInfo, SpatialRect};

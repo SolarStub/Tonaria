@@ -17,32 +17,44 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use crate::activity::{ActivityKind, ActivityManager, ActivityView};
 use crate::afk::{AfkMachine, AfkTransition, AFK_THRESHOLD_MS};
 use crate::color::session_color;
 use crate::config::{self, AppConfig, UpdateChannel};
 use crate::error::OverlayError;
-use crate::interp::{breathing_alpha, PeerMotion, Sample, STALE_MS, STALE_REMOVE_MS};
+use crate::game::{parking_slot_pos, GameStateMachine};
+use crate::interp::{breathing_alpha, PeerMotion, PosSender, Sample, STALE_MS, STALE_REMOVE_MS};
 use crate::membrane;
 use crate::net::session::{
-    local_normalized, locate_monitor, map_peer_position, map_peer_spatial, primary_span,
-    spatial_relative, DedupRing, MonitorSpan, Roster,
+    encode_local_layout, local_normalized, locate_monitor, map_peer_layout, map_peer_spatial,
+    primary_span, spatial_relative, DedupRing, MonitorSpan, Roster,
 };
 use crate::net::{NetEvent, NetThread};
+use crate::netstats::NetStatsTracker;
 use crate::offscreen;
 use crate::render::dcomp::{GpuContext, CULL_MARGIN};
 use crate::render::{
-    Scene, SceneBall, SceneCursor, SceneDroplet, SceneFlash, SceneIndicator, SceneRipple,
-    SceneSegment, SceneSpark,
+    Scene, SceneActivity, SceneBall, SceneCursor, SceneDroplet, SceneFlash, SceneIndicator,
+    SceneNetStatsHud, SceneRipple, SceneSegment, SceneSpark, SceneToast,
 };
 use crate::sparks;
 use crate::toy::Ball;
 use crate::win::input;
 use crate::win::monitors::{enumerate, MonitorRect};
 use crate::win::overlay::OverlayWindow;
-use tonaria_protocol::types::{AFK_ASLEEP, AFK_AWAKE, TOY_BALL, TOY_IMPULSE_SCALE, TOY_KIND_PUSH};
+use tonaria_protocol::normalize::{fixed_to_rel, fixed_to_vel, rel_to_fixed, vel_to_fixed};
+use tonaria_protocol::types::{
+    ACT_CANCEL, ACT_JOIN, ACT_PROPOSE, AFK_ASLEEP, AFK_AWAKE, BUTTON_LEFT, FLAG_GAME_CAPTURED,
+    FLAG_IN_GAME, TOY_BALL, TOY_IMPULSE_SCALE, TOY_KIND_PUSH, TOY_KIND_STATE,
+};
+use tonaria_protocol::SpatialRect;
 
 #[cfg(feature = "dev")]
 use crate::fakepeers::{Bounds, FakePeerSim};
+#[cfg(feature = "dev")]
+use crate::interp::{LegacyPeerMotion, LegacyPosSender};
+#[cfg(feature = "dev")]
+use crate::netdebug::{NetDebugState, NetcodeMode};
 #[cfg(feature = "dev")]
 use crate::render::{SceneSandboxBot, SceneSandboxFrame, SceneSandboxHit};
 #[cfg(feature = "dev")]
@@ -84,12 +96,6 @@ const FAKE_SESSION_BASE: u16 = u16::MAX - 1000;
 const MOTION_EPSILON: f32 = 0.05;
 /// Click ring pulse duration (ms).
 const CLICK_PULSE_MS: u64 = 220;
-/// POS send gate (PROTOCOL.md): > 2 px movement or >= 150 ms keepalive.
-const POS_MOVE_THRESHOLD_PX: i32 = 2;
-const POS_KEEPALIVE_MS: u64 = 150;
-/// Minimum interval between movement POS packets (~30 Hz): keeps the wire
-/// well under the server's 60/s rate limit while cursor motion is smooth.
-const POS_MIN_INTERVAL_MS: u64 = 33;
 /// zZz animation loop period (ms): a sleeping peer's z's drift and fade on
 /// this cycle (stage-4 AFK).
 const ZZZ_PERIOD_MS: u64 = 2_000;
@@ -247,6 +253,82 @@ fn wave_peak(intensity: f32) -> f32 {
 const BALL_PUSH_RADIUS_PX: f32 = 34.0;
 const BALL_PUSH_COOLDOWN_MS: u64 = 120;
 const BALL_PUSH_MIN_SPEED: f32 = 120.0;
+/// Authoritative ball state snapshot cadence while moving (~16.6 Hz, issue 008).
+const BALL_SYNC_INTERVAL_MS: u64 = 60;
+/// Generic foreground/cursor-capture poll cadence (issue 012).
+const GAME_POLL_INTERVAL_MS: u64 = 100;
+/// Periodic topmost re-assertion cadence while a fullscreen/borderless window
+/// is active (issue 012).
+const TOPMOST_REASSERT_INTERVAL_MS: u64 = 1500;
+/// Keepalive POS interval while cursor is captured by a game (suppresses
+/// dead-center jitter traffic, issue 012).
+const PARK_KEEPALIVE_MS: u64 = 150;
+/// Exponential glide time constant (s) for entering/exiting the corner parking bay.
+const PARK_SMOOTH_TAU_S: f32 = 0.08;
+/// Network-stats mini-HUD refresh interval (ms, 4 Hz while enabled, todo 004).
+const NET_STATS_REFRESH_MS: u64 = 250;
+
+/// Wrap-aware u16 sequence comparison (true when `seq` is strictly ahead of `last`).
+fn seq_newer_u16(seq: u16, last: u16) -> bool {
+    seq != last && seq.wrapping_sub(last) < 0x8000
+}
+
+/// Accept an incoming remote ball snapshot/push sequence `(session, seq)`.
+/// Rejects stale/reordered packets from the same sender (both `PUSH` and
+/// `STATE`), while allowing authority takeover from a different session.
+fn accept_ball_remote_seq(last: &mut Option<(u16, u16)>, session: u16, seq: u16) -> bool {
+    if let Some((prev_session, prev_seq)) = *last {
+        if prev_session == session && !seq_newer_u16(seq, prev_seq) {
+            return false;
+        }
+    }
+    *last = Some((session, seq));
+    true
+}
+
+/// Update `peer_game_flags` only when `PeerMotion::push` accepted the `POS`
+/// packet (prevents UDP-reordered older `POS` packets from un-parking a peer).
+/// Returns `true` if the stored game-flag bits changed.
+fn update_peer_game_flags_if_accepted(
+    peer_game_flags: &mut HashMap<u16, u8>,
+    session: u16,
+    flags: u8,
+    accepted: bool,
+) -> bool {
+    if !accepted {
+        return false;
+    }
+    let game_bits = flags & (FLAG_IN_GAME | FLAG_GAME_CAPTURED);
+    let prev_bits = peer_game_flags.insert(session, game_bits).unwrap_or(0);
+    prev_bits != game_bits
+}
+/// Maximum distance (px) outside local monitors for a peer's `KNOCK` to still
+/// render on our nearest outer wall. Knocks beyond this came from a peer's
+/// extra off-screen monitor and are suppressed (issue 009).
+const PEER_KNOCK_MAX_OUT_PX: f32 = 24.0;
+/// Select the receiver membrane segment for a peer `KNOCK` (issues 007 + 009):
+/// - Suppresses knocks when the peer is currently off-screen (`Some(false)`).
+/// - Snaps to the nearest membrane segment (outer wall OR internal monitor
+///   seam) within [`PEER_KNOCK_MAX_OUT_PX`]: if a single-monitor peer knocks
+///   their own outer wall where the dual-monitor receiver has an internal
+///   transition, the knock visibly lands on that seam; distant off-screen
+///   monitor walls and interior hits remain suppressed.
+///
+/// Pure + unit-tested.
+fn select_peer_knock_segment(
+    membrane: &[membrane::Segment],
+    px: f32,
+    py: f32,
+    peer_inside: Option<bool>,
+) -> Option<usize> {
+    if peer_inside == Some(false) {
+        return None;
+    }
+    let (segment, dist) =
+        membrane::nearest_segment(membrane, px.round() as i32, py.round() as i32)?;
+    (dist <= PEER_KNOCK_MAX_OUT_PX).then_some(segment)
+}
+
 /// Fallback knock-flash color before the own session id is known.
 const KNOCK_FALLBACK_COLOR: (f32, f32, f32) = (0.67, 0.72, 0.95);
 
@@ -321,6 +403,15 @@ fn membrane_of(monitors: &[MonitorRect]) -> Vec<membrane::Segment> {
     membrane::subdivide(&membrane::build(&rects), membrane::SUBDIVIDE_TARGET_PX)
 }
 
+/// Unsubdivided internal monitor seams (`seg.seam == true`), used for soft
+/// liquid-membrane transitions (ripples + droplets) without hard knock sparks.
+fn seams_of(monitors: &[MonitorRect]) -> Vec<membrane::Segment> {
+    membrane::build(&monitor_rects(monitors))
+        .into_iter()
+        .filter(|s| s.seam)
+        .collect()
+}
+
 /// Ball spawn point (stage 5.1): the primary monitor's center (fallback:
 /// the virtual-screen center).
 fn spawn_point(monitors: &[MonitorRect]) -> (f32, f32) {
@@ -389,6 +480,53 @@ const SANDBOX_HIGHLIGHT_MS: u64 = 450;
 /// outside the bot view, never a per-frame stream.
 #[cfg(feature = "dev")]
 const SANDBOX_OUT_REPORT_MS: u64 = 500;
+
+/// Dev net-debug: does any diagnostic visual (HUD, sync dot, trail, snap, or
+/// error vector) touch this monitor? Checked independently in `render_scene`
+/// (PITFALLS per-monitor render gate).
+#[cfg(feature = "dev")]
+fn net_debug_touches(scene: &Scene, monitor: MonitorRect) -> bool {
+    let Some(debug) = &scene.net_debug else {
+        return false;
+    };
+    if debug.hud_origin == Some((monitor.left, monitor.top)) && !debug.hud_lines.is_empty() {
+        return true;
+    }
+    let in_monitor = |x: f32, y: f32| {
+        x >= monitor.left as f32 - CULL_MARGIN
+            && x <= monitor.right as f32 + CULL_MARGIN
+            && y >= monitor.top as f32 - CULL_MARGIN
+            && y <= monitor.bottom as f32 + CULL_MARGIN
+    };
+    let seg_hits = |ax: f32, ay: f32, bx: f32, by: f32| {
+        let min_x = ax.min(bx);
+        let max_x = ax.max(bx);
+        let min_y = ay.min(by);
+        let max_y = ay.max(by);
+        max_x >= monitor.left as f32 - CULL_MARGIN
+            && min_x <= monitor.right as f32 + CULL_MARGIN
+            && max_y >= monitor.top as f32 - CULL_MARGIN
+            && min_y <= monitor.bottom as f32 + CULL_MARGIN
+    };
+    debug.sync_dots.iter().any(|d| in_monitor(d.x, d.y))
+        || debug
+            .local_segments
+            .iter()
+            .any(|s| seg_hits(s.ax, s.ay, s.bx, s.by))
+        || debug
+            .trail_segments
+            .iter()
+            .any(|s| seg_hits(s.ax, s.ay, s.bx, s.by))
+        || debug
+            .whiskers
+            .iter()
+            .any(|w| seg_hits(w.ax, w.ay, w.bx, w.by))
+        || debug.snaps.iter().any(|s| seg_hits(s.ax, s.ay, s.bx, s.by))
+        || debug
+            .error_vectors
+            .iter()
+            .any(|v| seg_hits(v.ax, v.ay, v.bx, v.by))
+}
 
 /// Dev sandbox: does any dev-only sandbox element (dashed 4:3 frame, wall-hit
 /// highlight, bot) touch this monitor? Production elements (indicators,
@@ -494,7 +632,6 @@ const SANDBOX_CYAN: (f32, f32, f32) = (0.35, 0.85, 1.0);
 
 /// Dev sandbox: the host monitor for the virtual 4:3 view — the primary,
 /// falling back to the largest monitor when no primary is flagged.
-#[cfg(feature = "dev")]
 fn primary_rect(monitors: &[MonitorRect]) -> Option<membrane::Rect> {
     let pick = monitors.iter().find(|m| m.primary).or_else(|| {
         monitors
@@ -623,6 +760,7 @@ fn virtual_bounds(monitors: &[MonitorRect]) -> Bounds {
 struct FakePeerSlots {
     peer_slots: HashMap<u16, usize>,
     motions: Vec<PeerMotion>,
+    legacy_motions: Vec<LegacyPeerMotion>,
     prev_positions: Vec<Option<(f32, f32)>>,
     /// Click pulse start (ms) per slot; `None` = no pulse in flight.
     click_ms: Vec<Option<u64>>,
@@ -640,6 +778,7 @@ fn init_fake_slots(fake: &Option<FakePeerSim>) -> FakePeerSlots {
     let mut slots = FakePeerSlots {
         peer_slots: HashMap::new(),
         motions: Vec::new(),
+        legacy_motions: Vec::new(),
         prev_positions: Vec::new(),
         click_ms: Vec::new(),
         prev_buttons: Vec::new(),
@@ -648,6 +787,7 @@ fn init_fake_slots(fake: &Option<FakePeerSim>) -> FakePeerSlots {
         for index in 0..FAKE_PEER_COUNT {
             let slot = slots.motions.len();
             slots.motions.push(PeerMotion::new());
+            slots.legacy_motions.push(LegacyPeerMotion::new());
             slots.prev_positions.push(None);
             slots.click_ms.push(None);
             slots.prev_buttons.push(0);
@@ -734,7 +874,7 @@ pub struct App {
     /// rate; recomputed on topology rebuild.
     frame_interval_ms: u64,
     net: Option<NetThread>,
-    /// Persisted user configuration (`%APPDATA%\Tonaria\config.toml`).
+    /// Persisted user configuration (`%LOCALAPPDATA%\SolarStub\Tonaria\config.toml`).
     config: AppConfig,
     /// Active room code label for the tray status line (CLI or config).
     active_room: Option<String>,
@@ -751,9 +891,8 @@ pub struct App {
     click_ms: Vec<Option<u64>>,
     /// Last emitted button bit per slot (rising-edge detection).
     prev_buttons: Vec<u8>,
-    /// Last sent local cursor position (event-driven POS gate).
-    last_sent: Option<(i32, i32)>,
-    last_sent_ms: u64,
+    /// Adaptive local POS send scheduler (60/45/30 Hz + brake/stop flush).
+    pos_sender: PosSender,
     /// Forces one render frame when a peer slot was removed (PEER_LEAVE or
     /// the 5 s stale removal): the scene no longer contains the cursor, so
     /// without this the last committed frame would keep its pixels (ghost).
@@ -774,6 +913,12 @@ pub struct App {
     self_session: Option<u16>,
     /// Membrane topology (stage 5.1), rebuilt with the monitor set.
     membrane: Vec<membrane::Segment>,
+    /// Unsubdivided internal seams between adjacent local monitors (issue 009):
+    /// crossings emit soft liquid-membrane ripples/droplets, not hard knocks.
+    unsubdivided_seams: Vec<membrane::Segment>,
+    /// Received spatial monitor layouts per peer session (issues 007 + 009).
+    /// Stored in wire `SpatialRect`s so local topology rebuilds re-map cleanly.
+    peer_layouts: HashMap<u16, Vec<SpatialRect>>,
     /// Previous cursor sample (position + time) for knock detection and
     /// cursor speed (ball pushes).
     cursor_prev: Option<(i32, i32, u64)>,
@@ -794,18 +939,31 @@ pub struct App {
     waves: Vec<ImpactWave>,
     /// Impact sparks (stage 5.1): live particle streaks.
     sparks: Vec<sparks::Spark>,
-    /// Room ball (stage 5.1): locally simulated from relayed pushes.
+    /// Room ball (stage 5.1 / issue 008): locally simulated with authoritative
+    /// spatial state snapshots from the last pusher.
     ball: Ball,
-    /// Ball position at the previous tick (movement detection).
+    /// Ball rendered position at the previous tick (movement detection).
     ball_prev: (f32, f32),
     /// Last ball push sent (ms): push cooldown.
     last_ball_push_ms: u64,
+    /// True while this client is the active ball authority (last pusher).
+    ball_is_authority: bool,
+    /// Last authoritative `TOY_KIND_STATE` snapshot sent (ms).
+    ball_last_sync_ms: u64,
+    /// True if the ball was moving on the previous tick (triggers final rest snapshot).
+    ball_was_moving: bool,
+    /// Wrap-aware `(session, seq)` guard for incoming ball snapshots.
+    ball_remote_seq: Option<(u16, u16)>,
     /// Previous tick time (ms): ball integration step.
     last_tick_ms: u64,
     /// Per-overlay content flag (stage-1 ghost-clear pattern, extended for
     /// stage 5): an overlay renders while it contains cursors/ball/flashes,
     /// plus one final frame after they leave (so stale pixels get cleared).
     overlay_had_content: Vec<bool>,
+    /// Per-overlay flag tracking whether the last committed frame on that
+    /// monitor contained the ball (prevents ghost/doubled balls on fast seam
+    /// crossings or teleports, issue 008).
+    overlay_ball_drawn: Vec<bool>,
     /// Per-peer off-screen indicator state (production): tracks visibility
     /// transitions, damped edge-clamped indicator position, and pop-in clock.
     peer_offscreen: HashMap<u16, PeerOffscreenState>,
@@ -813,6 +971,37 @@ pub struct App {
     ripples: Vec<MembraneRipple>,
     /// Live glowing droplets (peer indicator retractions tracking live cursors).
     droplets: Vec<PeerDroplet>,
+    /// Local game / cursor-capture detector (issue 012).
+    game_state: GameStateMachine,
+    /// Last timestamp (ms) `win::input::poll_game_signals` ran.
+    last_game_poll_ms: u64,
+    /// Last seen foreground window handle (triggers immediate topmost re-assert
+    /// on borderless game focus changes).
+    last_fg_hwnd: isize,
+    /// Last timestamp (ms) overlays re-asserted `HWND_TOPMOST`.
+    last_topmost_ms: u64,
+    /// Last game-status flag bits sent in `POS.flags`.
+    last_sent_game_flags: u8,
+    /// Last keepalive POS sent while captured in a game.
+    last_park_keepalive_ms: u64,
+    /// Latest `FLAG_IN_GAME | FLAG_GAME_CAPTURED` bits per peer session.
+    peer_game_flags: HashMap<u16, u8>,
+    /// Smooth visual glide position for peers entering/exiting the parking bay.
+    peer_park_pos: HashMap<u16, (f32, f32)>,
+    /// Per-peer network statistics tracker (todo 004).
+    net_stats: NetStatsTracker,
+    /// Opt-in top-left network stats HUD visibility (toggled via tray).
+    net_stats_visible: bool,
+    /// Last timestamp (ms) HUD text lines were rebuilt.
+    net_stats_last_refresh_ms: u64,
+    /// Cached formatted HUD lines (zero work when HUD is hidden).
+    net_stats_cached_lines: Vec<(String, (f32, f32, f32))>,
+    /// Last rendered bottom-right updater toast (drives change + clear frames).
+    last_toast: Option<SceneToast>,
+    /// Room "Activities" ("Дела") state machine + Ping-Pong match (todos 007 + 008).
+    activity: ActivityManager,
+    /// Tracks activity visibility transitions for tray label sync & ghost-clear.
+    activity_was_active: bool,
     #[cfg(feature = "dev")]
     fake: Option<FakePeerSim>,
     /// Dev sandbox (`--sandbox`): the virtual 4:3 neighbor debug stand.
@@ -822,6 +1011,15 @@ pub struct App {
     /// classification (rebuilt with the topology).
     #[cfg(feature = "dev")]
     sandbox_crossings: Vec<membrane::Segment>,
+    /// Dev netcode diagnostic overlay (`--net-debug`): dual trajectories,
+    /// deviation whiskers, snap flashes, and live A/B comparison HUD.
+    #[cfg(feature = "dev")]
+    net_debug: Option<NetDebugState>,
+    /// Dev-only legacy netcode buffers for live F9 A/B comparison (`--net-debug`).
+    #[cfg(feature = "dev")]
+    legacy_motions: Vec<LegacyPeerMotion>,
+    #[cfg(feature = "dev")]
+    legacy_pos_sender: LegacyPosSender,
 }
 
 impl App {
@@ -851,17 +1049,18 @@ impl App {
         let has_dev_mode = false;
 
         // Priority: CLI flags > saved config.toml > first-run compact dialog.
+        // Local dev modes (--fake-peers / --sandbox) stay offline unless
+        // explicit CLI net flags are passed (otherwise a saved config.toml
+        // connects to the real room and its JOINED snapshot prunes fake slots).
         let effective_net = if let Some(cli) = cli_net {
             Some(cli)
+        } else if has_dev_mode {
+            None
         } else if let Some(saved) = config.to_net_config() {
             Some(saved)
-        } else if !has_dev_mode {
-            if let Some(updated) = crate::win::dialog::show_room_dialog(&config) {
-                config = updated;
-                config.to_net_config()
-            } else {
-                None
-            }
+        } else if let Some(updated) = crate::win::dialog::show_room_dialog(&config) {
+            config = updated;
+            config.to_net_config()
         } else {
             None
         };
@@ -904,9 +1103,16 @@ impl App {
         };
 
         #[cfg(feature = "dev")]
+        let net_debug = args
+            .iter()
+            .any(|arg| arg == "--net-debug")
+            .then(NetDebugState::new);
+
+        #[cfg(feature = "dev")]
         let FakePeerSlots {
             peer_slots,
             motions,
+            legacy_motions,
             prev_positions,
             click_ms,
             prev_buttons,
@@ -925,6 +1131,7 @@ impl App {
         // Stage 5.1: membrane topology + ball spawn (primary monitor center;
         // fallback: virtual-screen center).
         let membrane = membrane_of(&monitors);
+        let unsubdivided_seams = seams_of(&monitors);
         let spawn = spawn_point(&monitors);
         let ball = Ball::spawn(spawn.0, spawn.1);
         let overlay_count = overlays.len();
@@ -945,8 +1152,7 @@ impl App {
             prev_positions,
             click_ms,
             prev_buttons,
-            last_sent: None,
-            last_sent_ms: 0,
+            pos_sender: PosSender::new(),
             slots_dirty: false,
             stale_watch: HashMap::new(),
             afk: AfkMachine::new(),
@@ -954,6 +1160,8 @@ impl App {
             capture_mode: false,
             self_session: None,
             membrane,
+            unsubdivided_seams,
+            peer_layouts: HashMap::new(),
             cursor_prev: None,
             cursor_history: std::collections::VecDeque::new(),
             blocked_edges: Vec::new(),
@@ -962,17 +1170,43 @@ impl App {
             ball,
             ball_prev: spawn,
             last_ball_push_ms: 0,
+            ball_is_authority: false,
+            ball_last_sync_ms: 0,
+            ball_was_moving: false,
+            ball_remote_seq: None,
             last_tick_ms: 0,
             overlay_had_content: vec![false; overlay_count],
+            overlay_ball_drawn: vec![false; overlay_count],
             peer_offscreen: HashMap::new(),
             ripples: Vec::new(),
             droplets: Vec::new(),
+            game_state: GameStateMachine::new(),
+            last_game_poll_ms: 0,
+            last_fg_hwnd: 0,
+            last_topmost_ms: 0,
+            last_sent_game_flags: 0,
+            last_park_keepalive_ms: 0,
+            peer_game_flags: HashMap::new(),
+            peer_park_pos: HashMap::new(),
+            net_stats: NetStatsTracker::new(),
+            net_stats_visible: false,
+            net_stats_last_refresh_ms: 0,
+            net_stats_cached_lines: Vec::new(),
+            last_toast: None,
+            activity: ActivityManager::new(),
+            activity_was_active: false,
             #[cfg(feature = "dev")]
             fake,
             #[cfg(feature = "dev")]
             sandbox,
             #[cfg(feature = "dev")]
             sandbox_crossings,
+            #[cfg(feature = "dev")]
+            net_debug,
+            #[cfg(feature = "dev")]
+            legacy_motions,
+            #[cfg(feature = "dev")]
+            legacy_pos_sender: LegacyPosSender::new(),
         })
     }
 
@@ -992,6 +1226,11 @@ impl App {
         self.config.channel == UpdateChannel::Beta
     }
 
+    /// True when relay-only transport is enabled (direct P2P disabled, todo 005).
+    pub fn relay_only(&self) -> bool {
+        self.config.relay_only
+    }
+
     /// Human-readable Russian tray status line.
     pub fn status_label(&self) -> String {
         if self.net.is_none() {
@@ -1007,9 +1246,21 @@ impl App {
         crate::win::tray::set_status_text(&self.status_label());
     }
 
+    /// Clear any active room activity and schedule a ghost-clear frame.
+    fn clear_activity(&mut self) {
+        self.activity.clear();
+        if self.activity_was_active {
+            self.activity_was_active = false;
+            crate::win::tray::set_activity_active(false);
+            self.overlay_had_content.fill(true);
+            self.slots_dirty = true;
+        }
+    }
+
     /// Switch to a new `AppConfig` (from the compact room/nick dialog) and
     /// reconnect live without restarting the process.
     fn reconnect_with(&mut self, cfg: AppConfig) {
+        self.clear_activity();
         self.config = cfg;
         self.net = None;
         self.self_session = None;
@@ -1018,11 +1269,30 @@ impl App {
         self.stale_watch.clear();
         self.asleep.clear();
         self.peer_offscreen.clear();
+        self.peer_layouts.clear();
+        self.peer_game_flags.clear();
+        self.peer_park_pos.clear();
+        self.net_stats.clear();
+        self.game_state.reset();
+        self.last_sent_game_flags = 0;
+        self.ball_is_authority = false;
+        self.ball_was_moving = false;
+        self.ball_remote_seq = None;
         self.ripples.clear();
         self.droplets.clear();
+        #[cfg(feature = "dev")]
+        if let Some(dbg) = self.net_debug.as_mut() {
+            dbg.clear();
+        }
         self.dedup.clear();
-        self.last_sent = None;
-        self.last_sent_ms = 0;
+        self.pos_sender.reset();
+        #[cfg(feature = "dev")]
+        {
+            self.legacy_pos_sender.reset();
+            for m in &mut self.legacy_motions {
+                m.reset();
+            }
+        }
         self.slots_dirty = true;
 
         if let Some(net_cfg) = self.config.to_net_config() {
@@ -1046,16 +1316,19 @@ impl App {
     /// resting ball. The membrane is invisible by default (user decision
     /// 2026-12-22 — it manifests only as the knock wave), so nothing else
     /// is drawn here.
-    pub fn render_initial(&self) -> Result<(), OverlayError> {
+    pub fn render_initial(&mut self) -> Result<(), OverlayError> {
+        let (bx, by) = self.ball.render_pos();
         let scene = Scene {
-            ball: Some(SceneBall {
-                x: self.ball.x,
-                y: self.ball.y,
-            }),
+            ball: Some(SceneBall { x: bx, y: by }),
             ..Default::default()
         };
-        for overlay in &self.overlays {
+        for (index, overlay) in self.overlays.iter().enumerate() {
             overlay.render_scene(&scene)?;
+            let monitor = self.monitors[index];
+            self.overlay_ball_drawn[index] = bx >= monitor.left as f32 - CULL_MARGIN
+                && bx <= monitor.right as f32 + CULL_MARGIN
+                && by >= monitor.top as f32 - CULL_MARGIN
+                && by <= monitor.bottom as f32 + CULL_MARGIN;
         }
         Ok(())
     }
@@ -1100,19 +1373,48 @@ impl App {
         self.overlays = fresh;
         crate::win::overlay::REBUILDING.store(false, Ordering::Relaxed);
 
+        let old_primary = primary_rect(&self.monitors);
         self.monitors = monitors;
+        // Stage 5.1 / issue 008: preserve the ball's primary-relative position
+        // across display mode switches (e.g. fullscreen game launch) and clamp
+        // inside the new virtual bounds so it never flies onto another monitor.
+        let new_primary = primary_rect(&self.monitors);
+        let new_bounds = virtual_rect(&self.monitors);
+        let new_spawn = spawn_point(&self.monitors);
+        self.ball
+            .remap_to_topology(old_primary, new_primary, new_bounds, new_spawn);
+        self.ball_prev = self.ball.render_pos();
         // Stage 5.1: the membrane follows the topology; the in-flight wave
         // belongs to the previous segment graph and is dropped.
         self.membrane = membrane_of(&self.monitors);
+        self.unsubdivided_seams = seams_of(&self.monitors);
         self.waves.clear();
         self.sparks.clear();
         self.cursor_prev = None;
         self.cursor_history.clear();
         self.blocked_edges.clear();
         self.peer_offscreen.clear();
+        self.peer_layouts.clear();
+        self.peer_game_flags.clear();
+        self.peer_park_pos.clear();
+        self.net_stats.clear();
+        self.game_state.reset();
+        self.last_sent_game_flags = 0;
+        self.ball_is_authority = false;
+        self.ball_was_moving = false;
+        self.ball_remote_seq = None;
         self.ripples.clear();
         self.droplets.clear();
-        self.overlay_had_content = vec![false; self.overlays.len()];
+        if self.self_session.is_some() {
+            self.send_local_layout();
+        }
+        #[cfg(feature = "dev")]
+        if let Some(dbg) = self.net_debug.as_mut() {
+            dbg.clear();
+        }
+        self.overlay_had_content = vec![true; self.overlays.len()];
+        self.overlay_ball_drawn = vec![false; self.overlays.len()];
+        self.slots_dirty = true;
 
         // Dev sandbox: the crossing topology follows the display set; the
         // 4:3 view re-centers on the (possibly new) primary and the bot is
@@ -1162,6 +1464,12 @@ impl App {
                 &mut self.click_ms,
                 &mut self.prev_buttons,
             );
+            for index in 0..FAKE_PEER_COUNT {
+                let session = FAKE_SESSION_BASE + index as u16;
+                if let Some(&slot) = self.peer_slots.get(&session) {
+                    self.legacy_motions[slot].reset();
+                }
+            }
         }
     }
 
@@ -1195,15 +1503,79 @@ impl App {
             }
         }
         if crate::win::tray::BETA_DIRTY.swap(false, Ordering::Relaxed) {
-            self.config.channel = match self.config.channel {
+            let next_channel = match self.config.channel {
                 UpdateChannel::Stable => UpdateChannel::Beta,
                 UpdateChannel::Beta => UpdateChannel::Stable,
             };
+            let server_changed = self.config.set_channel(next_channel);
             crate::win::tray::set_beta_checked(self.beta_channel());
             let _ = config::save(&self.config);
+            if server_changed && self.net.is_some() {
+                let updated = self.config.clone();
+                self.reconnect_with(updated);
+            }
         }
         if crate::win::tray::CHECK_UPDATE_DIRTY.swap(false, Ordering::Relaxed) {
-            crate::updater::spawn_check(self.config.channel);
+            crate::updater::spawn_check(self.config.channel, true);
+        }
+        if crate::win::tray::PING_PONG_DIRTY.swap(false, Ordering::Relaxed) {
+            let now_btn = monotonic_ms();
+            let outbound = if self.activity.is_active() {
+                self.activity.cancel(now_btn)
+            } else if let Some(self_session) = self.self_session {
+                self.activity
+                    .propose(ActivityKind::PingPong, self_session, now_btn)
+            } else {
+                None
+            };
+            if let (Some(net), Some(msg)) = (&self.net, outbound) {
+                net.send_activity(msg.kind, msg.op, msg.match_id, msg.data, msg.reliable);
+            }
+            self.slots_dirty = true;
+        }
+        if crate::win::tray::BILLIARDS_DIRTY.swap(false, Ordering::Relaxed) {
+            let now_btn = monotonic_ms();
+            if !self.activity.is_active() {
+                if let Some(self_session) = self.self_session {
+                    if let Some(msg) =
+                        self.activity
+                            .propose(ActivityKind::Billiards, self_session, now_btn)
+                    {
+                        if let Some(net) = &self.net {
+                            net.send_activity(
+                                msg.kind,
+                                msg.op,
+                                msg.match_id,
+                                msg.data,
+                                msg.reliable,
+                            );
+                        }
+                        self.slots_dirty = true;
+                    }
+                }
+            }
+        }
+        if crate::win::tray::NET_STATS_DIRTY.swap(false, Ordering::Relaxed) {
+            self.net_stats_visible = !self.net_stats_visible;
+            crate::win::tray::set_net_stats_checked(self.net_stats_visible);
+            self.net_stats_last_refresh_ms = 0;
+            self.overlay_had_content.fill(true);
+            self.slots_dirty = true;
+        }
+        if crate::win::tray::RELAY_ONLY_DIRTY.swap(false, Ordering::Relaxed) {
+            self.config.relay_only = !self.config.relay_only;
+            crate::win::tray::set_relay_only_checked(self.config.relay_only);
+            let _ = config::save(&self.config);
+            if self.config.relay_only {
+                self.net_stats.reset_direct_routes();
+            }
+            if let Some(net) = &self.net {
+                net.set_relay_only(self.config.relay_only);
+            }
+            self.net_stats_last_refresh_ms = 0;
+            if self.net_stats_visible {
+                self.slots_dirty = true;
+            }
         }
         let mut mode_changed = false;
         if crate::win::tray::MODE_DIRTY.swap(false, Ordering::Relaxed) {
@@ -1231,6 +1603,25 @@ impl App {
         self.drain_net(now);
         // One cursor poll per tick: POS send + knock detection + ball push.
         let sample = input::poll();
+        #[cfg(feature = "dev")]
+        if let Some(dbg) = self.net_debug.as_mut() {
+            let (f9, f10) = input::poll_net_debug_keys();
+            if dbg.poll_hotkeys(f9, f10) {
+                // Live A/B mode switch (F9): reset sender and receiver buffers
+                // cleanly so NEW and OLD streams never mix.
+                self.pos_sender.reset();
+                self.legacy_pos_sender.reset();
+                for m in &mut self.motions {
+                    m.reset();
+                }
+                for m in &mut self.legacy_motions {
+                    m.reset();
+                }
+                self.prev_positions.fill(None);
+                self.slots_dirty = true;
+            }
+            dbg.record_local_cursor(now, sample.x as f32, sample.y as f32);
+        }
         let cursor_prev = self.cursor_prev.take();
         self.cursor_prev = Some((sample.x, sample.y, now));
         // Stage 5.1 (user spec round 7): maintain the ~40 ms cursor history
@@ -1250,9 +1641,32 @@ impl App {
         // observation of the local cursor).
         #[cfg(feature = "dev")]
         self.tick_sandbox(now, sample);
+        // Generic game / cursor-capture polling + borderless fullscreen topmost
+        // re-assertion (~10 Hz, zero hooks, issue 012).
+        if now.saturating_sub(self.last_game_poll_ms) >= GAME_POLL_INTERVAL_MS {
+            self.last_game_poll_ms = now;
+            let signals = input::poll_game_signals();
+            let fg_changed = signals.foreground_hwnd != self.last_fg_hwnd;
+            self.last_fg_hwnd = signals.foreground_hwnd;
+            if signals.foreground_fullscreen
+                && (fg_changed
+                    || now.saturating_sub(self.last_topmost_ms) >= TOPMOST_REASSERT_INTERVAL_MS)
+            {
+                for overlay in &self.overlays {
+                    overlay.assert_topmost();
+                }
+                self.last_topmost_ms = now;
+            }
+            let idle_ms = input::last_input_idle_ms();
+            self.game_state
+                .update(now, signals, idle_ms, (sample.x, sample.y));
+        }
+        let local_captured = self.game_state.status().captured;
         if self.net.is_some() {
             self.send_local_pos(now, sample);
-            self.detect_local_knock(now, sample, cursor_prev, mean_speeds);
+            if !local_captured {
+                self.detect_local_knock(now, sample, cursor_prev, mean_speeds);
+            }
         }
         #[cfg(feature = "dev")]
         self.emit_fake(now);
@@ -1271,10 +1685,14 @@ impl App {
             }
         }
 
-        // Stage 5.1 ball: fixed-step integration + local cursor push.
+        // Stage 5.1 / issue 008 ball: fixed-step integration + local cursor
+        // push + periodic authoritative snapshots while moving.
         let ball_bounds = virtual_rect(&self.monitors);
         self.ball.step(elapsed, ball_bounds, &self.membrane);
-        self.detect_ball_push(now, sample, cursor_prev);
+        if !local_captured {
+            self.detect_ball_push(now, sample, cursor_prev);
+        }
+        self.sync_ball_state(now);
 
         // Stage 5.1 waves (RGB-strip model, user spec round 3): independent
         // impulses fade in place; drop the ones whose light reached zero.
@@ -1338,6 +1756,7 @@ impl App {
             })
             .collect();
 
+        let ball_render = self.ball.render_pos();
         let mut scene = Scene {
             membrane: self
                 .membrane
@@ -1352,8 +1771,8 @@ impl App {
             flashes: scene_flashes,
             sparks: scene_sparks,
             ball: Some(SceneBall {
-                x: self.ball.x,
-                y: self.ball.y,
+                x: ball_render.0,
+                y: ball_render.1,
             }),
             capture_active: self.capture_mode,
             ..Default::default()
@@ -1454,9 +1873,13 @@ impl App {
         let local_cursor = sample;
         // Stage 5.1: ball movement, live waves, and live sparks keep frames
         // coming (demand-driven: idle scenes still commit nothing).
-        let ball_moved = (self.ball.x - self.ball_prev.0).abs() > 0.01
-            || (self.ball.y - self.ball_prev.1).abs() > 0.01;
-        if ball_moved || !self.waves.is_empty() || !self.sparks.is_empty() {
+        let ball_moved = (ball_render.0 - self.ball_prev.0).abs() > 0.01
+            || (ball_render.1 - self.ball_prev.1).abs() > 0.01;
+        if ball_moved
+            || self.ball.is_animating()
+            || !self.waves.is_empty()
+            || !self.sparks.is_empty()
+        {
             moved = true;
         }
         // Dev sandbox: the bot, frame highlights, and projection marker
@@ -1465,13 +1888,45 @@ impl App {
         if self.sandbox.is_some() {
             moved = true;
         }
-        self.ball_prev = (self.ball.x, self.ball.y);
+        self.ball_prev = ball_render;
         // Stale-removal sweep first (5 s safety net; PEER_LEAVE is the
         // authoritative removal — issue 006); removed sessions are skipped
         // in the draw loop below.
-        let removals = stale_removals(&self.peer_slots, &self.motions, now);
+        #[cfg(feature = "dev")]
+        let legacy_active = self.is_legacy_netcode();
+        #[cfg(not(feature = "dev"))]
+        let legacy_active = false;
+        let removals: Vec<(u16, u64)> = if legacy_active {
+            #[cfg(feature = "dev")]
+            {
+                self.peer_slots
+                    .iter()
+                    .filter_map(|(session, slot)| {
+                        let age = self.legacy_motions[*slot].age_ms(now)?;
+                        (age > STALE_REMOVE_MS).then_some((*session, age))
+                    })
+                    .collect()
+            }
+            #[cfg(not(feature = "dev"))]
+            Vec::new()
+        } else {
+            stale_removals(&self.peer_slots, &self.motions, now)
+        };
         let my_rects = monitor_rects(&self.monitors);
+        let my_spans = self.monitor_spans();
+        let my_primary = primary_rect(&self.monitors);
         let smooth_dt = elapsed.min(100) as f32;
+        let park_alpha = 1.0 - (-(smooth_dt / 1000.0) / PARK_SMOOTH_TAU_S).exp();
+        let mut parked_sessions: Vec<u16> = self
+            .peer_slots
+            .keys()
+            .copied()
+            .filter(|s| {
+                !removals.iter().any(|(rem, _)| rem == s)
+                    && (self.peer_game_flags.get(s).copied().unwrap_or(0) & FLAG_GAME_CAPTURED) != 0
+            })
+            .collect();
+        parked_sessions.sort_unstable();
         let mut live_peer_positions: HashMap<u16, (f32, f32)> = HashMap::new();
         for (&session, &slot) in &self.peer_slots {
             // Stale-peer indicator (issue 006 / PROTOCOL.md "Reliability"):
@@ -1481,7 +1936,17 @@ impl App {
             if removals.iter().any(|(removed, _)| *removed == session) {
                 continue;
             }
-            let Some(age) = self.motions[slot].age_ms(now) else {
+            let age_opt = if legacy_active {
+                #[cfg(feature = "dev")]
+                {
+                    self.legacy_motions[slot].age_ms(now)
+                }
+                #[cfg(not(feature = "dev"))]
+                None
+            } else {
+                self.motions[slot].age_ms(now)
+            };
+            let Some(age) = age_opt else {
                 continue;
             };
             let stale = age > STALE_MS;
@@ -1502,9 +1967,45 @@ impl App {
                 // the 5 s stale removal).
                 bad_link_animating = true;
             }
-            let Some((x, y)) = self.motions[slot].render_at(now) else {
+            let rendered_opt = if legacy_active {
+                #[cfg(feature = "dev")]
+                {
+                    self.legacy_motions[slot].render_sample(now)
+                }
+                #[cfg(not(feature = "dev"))]
+                None
+            } else {
+                self.motions[slot].render_blended(now)
+            };
+            let Some(rendered) = rendered_opt else {
                 continue;
             };
+            let (x, y) = (rendered.x, rendered.y);
+            #[cfg(feature = "dev")]
+            if let Some(dbg) = self.net_debug.as_mut() {
+                let (delay_ms, jitter_ms) = if legacy_active {
+                    (
+                        self.legacy_motions[slot].delay_ms(),
+                        self.legacy_motions[slot].jitter_ewma_ms(),
+                    )
+                } else {
+                    (
+                        self.motions[slot].delay_ms(),
+                        self.motions[slot].jitter_ewma_ms(),
+                    )
+                };
+                dbg.record_render(
+                    session,
+                    now,
+                    x,
+                    y,
+                    rendered.mode,
+                    delay_ms,
+                    jitter_ms,
+                    (local_cursor.x as f32, local_cursor.y as f32),
+                    self.roster.nick(session).map(String::from),
+                );
+            }
             live_peer_positions.insert(session, (x, y));
             if self.prev_positions[slot].is_none_or(|(px, py)| {
                 (px - x).abs() > MOTION_EPSILON || (py - y).abs() > MOTION_EPSILON
@@ -1531,127 +2032,268 @@ impl App {
             // Stage-4: deterministic nick color, nick badge, and the AFK
             // zZz + hover idle time for sleeping peers.
             let color = session_color(session);
+            let prev_pos = self.prev_positions[slot];
+            let pflags = self.peer_game_flags.get(&session).copied().unwrap_or(0);
+            let peer_parked = (pflags & FLAG_GAME_CAPTURED) != 0;
+            let peer_in_game = peer_parked || (pflags & FLAG_IN_GAME) != 0;
+
+            // Issue 012: when a peer's cursor is captured by a game, smoothly
+            // glide it into the bottom-right parking bay on our primary monitor
+            // (suppressing off-screen indicators and center-pinned clutter).
+            if peer_parked {
+                if let Some(primary) = my_primary {
+                    let park_slot = parked_sessions
+                        .iter()
+                        .position(|&s| s == session)
+                        .unwrap_or(0);
+                    let target = parking_slot_pos(primary, park_slot);
+                    let start = self
+                        .peer_park_pos
+                        .get(&session)
+                        .copied()
+                        .or(prev_pos)
+                        .unwrap_or(target);
+                    let cur = (
+                        start.0 + (target.0 - start.0) * park_alpha,
+                        start.1 + (target.1 - start.1) * park_alpha,
+                    );
+                    let cur = if (cur.0 - target.0).abs() < 0.4 && (cur.1 - target.1).abs() < 0.4 {
+                        target
+                    } else {
+                        moved = true;
+                        cur
+                    };
+                    self.peer_park_pos.insert(session, cur);
+                    self.prev_positions[slot] = Some(cur);
+                    self.peer_offscreen.remove(&session);
+
+                    let nick = self.roster.nick(session).map(String::from);
+                    let asleep_onset = self.asleep.get(&session).copied();
+                    let zzz = asleep_onset.map(|onset| {
+                        let phase = now.saturating_sub(onset) % ZZZ_PERIOD_MS;
+                        phase as f32 / ZZZ_PERIOD_MS as f32
+                    });
+                    if zzz.is_some() {
+                        moved = true;
+                    }
+                    scene.cursors.push(SceneCursor {
+                        x: cur.0,
+                        y: cur.1,
+                        color,
+                        click: None,
+                        bad_link_alpha: stale.then(|| breathing_alpha(age - STALE_MS)),
+                        nick,
+                        zzz,
+                        idle_ms: None,
+                        in_game: true,
+                        parked: true,
+                    });
+                    continue;
+                }
+            }
+
+            // Smooth glide back out of the parking bay when a peer opens a
+            // game menu or Alt+Tabs back to the desktop.
+            let (x, y) = if let Some(start) = self.peer_park_pos.get(&session).copied() {
+                let cur = (
+                    start.0 + (x - start.0) * park_alpha,
+                    start.1 + (y - start.1) * park_alpha,
+                );
+                if (cur.0 - x).abs() < 1.0 && (cur.1 - y).abs() < 1.0 {
+                    self.peer_park_pos.remove(&session);
+                    (x, y)
+                } else {
+                    self.peer_park_pos.insert(session, cur);
+                    moved = true;
+                    cur
+                }
+            } else {
+                (x, y)
+            };
             self.prev_positions[slot] = Some((x, y));
 
-            // Production off-screen indicator + liquid membrane: check whether
-            // the peer's spatially mapped position falls inside any of my
-            // monitors; outside -> edge ripple on exit + game-style indicator;
-            // return -> inward ripple + retraction droplet into live cursor.
+            // Production off-screen indicator + liquid membrane (clamped to
+            // peer's known monitor layout so impossible hard walls never pop
+            // an indicator; 8 px exit hysteresis absorbs rounding; issues 007 + 009).
+            let peer_rects = self
+                .peer_layouts
+                .get(&session)
+                .map(|rects| map_peer_layout(&my_spans, rects));
             let off = self.peer_offscreen.entry(session).or_default();
-            if let Some((nearest_rect, proj, out_dist)) =
-                offscreen::project_to_monitors(&my_rects, x, y)
-            {
-                if off.inside == Some(true) {
-                    off.spawn_ms = Some(now);
-                    if let Some(edge) = proj.edge {
-                        for (a, b) in offscreen::edge_ripples(
-                            nearest_rect,
-                            (proj.anchor_x, proj.anchor_y),
-                            edge,
-                            offscreen::RIPPLE_HALF_PX,
-                        ) {
-                            self.ripples.push(MembraneRipple {
-                                a,
-                                b,
-                                color,
-                                start_ms: now,
-                            });
+            let was_inside = off.inside;
+            match offscreen::classify_peer_offscreen_with_layout(
+                &my_rects,
+                peer_rects.as_deref(),
+                x,
+                y,
+                was_inside,
+            ) {
+                offscreen::PeerScreenState::Outside {
+                    nearest_rect,
+                    proj,
+                    out_dist,
+                    cursor_x: ind_cx,
+                    cursor_y: ind_cy,
+                } => {
+                    if off.inside == Some(true) {
+                        off.spawn_ms = Some(now);
+                        if let Some(edge) = proj.edge {
+                            for (a, b) in offscreen::edge_ripples(
+                                nearest_rect,
+                                (proj.anchor_x, proj.anchor_y),
+                                edge,
+                                offscreen::RIPPLE_HALF_PX,
+                            ) {
+                                self.ripples.push(MembraneRipple {
+                                    a,
+                                    b,
+                                    color,
+                                    start_ms: now,
+                                });
+                            }
                         }
                     }
-                }
-                if off.smooth_pos.is_none() {
-                    off.spawn_ms = Some(now);
-                }
-                let target =
-                    offscreen::indicator_position(nearest_rect, (proj.anchor_x, proj.anchor_y));
-                let smoothed = offscreen::smooth_anchor(off.smooth_pos, target, smooth_dt);
-                if (smoothed.0 - target.0).abs() > 0.1 || (smoothed.1 - target.1).abs() > 0.1 {
-                    moved = true;
-                }
-                off.smooth_pos = Some(smoothed);
-                off.edge = proj.edge;
-                off.monitor_rect = Some(nearest_rect);
-                off.inside = Some(false);
+                    if off.smooth_pos.is_none() {
+                        off.spawn_ms = Some(now);
+                    }
+                    let target =
+                        offscreen::indicator_position(nearest_rect, (proj.anchor_x, proj.anchor_y));
+                    let smoothed = offscreen::smooth_anchor(off.smooth_pos, target, smooth_dt);
+                    if (smoothed.0 - target.0).abs() > 0.1 || (smoothed.1 - target.1).abs() > 0.1 {
+                        moved = true;
+                    }
+                    off.smooth_pos = Some(smoothed);
+                    off.edge = proj.edge;
+                    off.monitor_rect = Some(nearest_rect);
+                    off.inside = Some(false);
 
-                let spawn = off.spawn_ms.unwrap_or(now);
-                let spawn_age = now.saturating_sub(spawn);
-                if spawn_age < offscreen::INDICATOR_SPAWN_MS {
-                    moved = true;
+                    let spawn = off.spawn_ms.unwrap_or(now);
+                    let spawn_age = now.saturating_sub(spawn);
+                    if spawn_age < offscreen::INDICATOR_SPAWN_MS {
+                        moved = true;
+                    }
+                    let scale = offscreen::appearance_scale(
+                        spawn_age as f32 / offscreen::INDICATOR_SPAWN_MS as f32,
+                    );
+                    let arrow = offscreen::arrow_shape(out_dist);
+                    let (depth_scale, brightness) = offscreen::indicator_depth(out_dist);
+                    scene.indicators.push(SceneIndicator {
+                        anchor_x: smoothed.0,
+                        anchor_y: smoothed.1,
+                        cursor_x: ind_cx,
+                        cursor_y: ind_cy,
+                        color,
+                        scale,
+                        arrow_len: arrow.length,
+                        arrow_base: arrow.base,
+                        depth_scale,
+                        brightness,
+                        show_guide_line: false,
+                    });
                 }
-                let scale = offscreen::appearance_scale(
-                    spawn_age as f32 / offscreen::INDICATOR_SPAWN_MS as f32,
-                );
-                let arrow = offscreen::arrow_shape(out_dist);
-                let (depth_scale, brightness) = offscreen::indicator_depth(out_dist);
-                scene.indicators.push(SceneIndicator {
-                    anchor_x: smoothed.0,
-                    anchor_y: smoothed.1,
-                    cursor_x: x,
-                    cursor_y: y,
-                    color,
-                    scale,
-                    arrow_len: arrow.length,
-                    arrow_base: arrow.base,
-                    depth_scale,
-                    brightness,
-                    show_guide_line: false,
-                });
-            } else {
-                if off.inside == Some(false) {
-                    if let (Some(beacon), Some(edge), Some(rect)) =
-                        (off.smooth_pos, off.edge, off.monitor_rect)
-                    {
-                        for (a, b) in
-                            offscreen::edge_ripples(rect, beacon, edge, offscreen::RIPPLE_HALF_PX)
+                offscreen::PeerScreenState::Inside { x: cx, y: cy } => {
+                    if off.inside == Some(false) {
+                        if let (Some(beacon), Some(edge), Some(rect)) =
+                            (off.smooth_pos, off.edge, off.monitor_rect)
                         {
-                            self.ripples.push(MembraneRipple {
-                                a,
-                                b,
+                            for (a, b) in offscreen::edge_ripples(
+                                rect,
+                                beacon,
+                                edge,
+                                offscreen::RIPPLE_HALF_PX,
+                            ) {
+                                self.ripples.push(MembraneRipple {
+                                    a,
+                                    b,
+                                    color,
+                                    start_ms: now,
+                                });
+                            }
+                            self.droplets.push(PeerDroplet {
+                                session: Some(session),
                                 color,
-                                start_ms: now,
+                                droplet: offscreen::Droplet::retract(beacon, (cx, cy), now),
                             });
                         }
-                        self.droplets.push(PeerDroplet {
-                            session: Some(session),
-                            color,
-                            droplet: offscreen::Droplet::retract(beacon, (x, y), now),
-                        });
                     }
-                }
-                off.inside = Some(true);
-                off.smooth_pos = None;
-                off.edge = None;
-                off.monitor_rect = None;
-                off.spawn_ms = None;
+                    off.inside = Some(true);
+                    off.smooth_pos = None;
+                    off.edge = None;
+                    off.monitor_rect = None;
+                    off.spawn_ms = None;
 
-                let nick = self.roster.nick(session).map(String::from);
-                let asleep_onset = self.asleep.get(&session).copied();
-                let zzz = asleep_onset.map(|onset| {
-                    let phase = now.saturating_sub(onset) % ZZZ_PERIOD_MS;
-                    phase as f32 / ZZZ_PERIOD_MS as f32
-                });
-                let idle_ms = asleep_onset.and_then(|onset| {
-                    let hovering = (local_cursor.x as f32 - x).abs() <= HOVER_RADIUS_PX
-                        && (local_cursor.y as f32 - y).abs() <= HOVER_RADIUS_PX;
-                    hovering.then_some(AFK_THRESHOLD_MS + now.saturating_sub(onset))
-                });
-                if zzz.is_some() {
-                    // The zZz animates while the peer sleeps: keep frames coming.
-                    moved = true;
+                    // Soft liquid-membrane transition when an on-screen peer
+                    // crosses one of our internal monitor seams (issue 009).
+                    if was_inside == Some(true) {
+                        if let Some((px, py)) = prev_pos {
+                            let p0 = (px.round() as i32, py.round() as i32);
+                            let p1 = (cx.round() as i32, cy.round() as i32);
+                            if let Some((seg, hit)) =
+                                membrane::detect_seam_crossing(&self.unsubdivided_seams, p0, p1)
+                            {
+                                let hit_f = (hit.0 as f32, hit.1 as f32);
+                                let (ra, rb) = offscreen::centered_segment(
+                                    (seg.ax as f32, seg.ay as f32),
+                                    (seg.bx as f32, seg.by as f32),
+                                    hit_f,
+                                    offscreen::RIPPLE_HALF_PX,
+                                );
+                                self.ripples.push(MembraneRipple {
+                                    a: ra,
+                                    b: rb,
+                                    color,
+                                    start_ms: now,
+                                });
+                                let dx = cx - px;
+                                let dy = cy - py;
+                                let len = dx.hypot(dy);
+                                if len >= 1e-3 {
+                                    self.droplets.push(PeerDroplet {
+                                        session: None,
+                                        color,
+                                        droplet: offscreen::Droplet::fly(
+                                            hit_f,
+                                            (dx / len, dy / len),
+                                            now,
+                                        ),
+                                    });
+                                }
+                                moved = true;
+                            }
+                        }
+                    }
+
+                    let nick = self.roster.nick(session).map(String::from);
+                    let asleep_onset = self.asleep.get(&session).copied();
+                    let zzz = asleep_onset.map(|onset| {
+                        let phase = now.saturating_sub(onset) % ZZZ_PERIOD_MS;
+                        phase as f32 / ZZZ_PERIOD_MS as f32
+                    });
+                    let idle_ms = asleep_onset.and_then(|onset| {
+                        let hovering = (local_cursor.x as f32 - cx).abs() <= HOVER_RADIUS_PX
+                            && (local_cursor.y as f32 - cy).abs() <= HOVER_RADIUS_PX;
+                        hovering.then_some(AFK_THRESHOLD_MS + now.saturating_sub(onset))
+                    });
+                    if zzz.is_some() {
+                        // The zZz animates while the peer sleeps: keep frames coming.
+                        moved = true;
+                    }
+                    scene.cursors.push(SceneCursor {
+                        x: cx,
+                        y: cy,
+                        color,
+                        click,
+                        // The cursor itself is never dimmed; the stale state is
+                        // conveyed by the breathing bad-link glyph alone (user
+                        // decision 2026-12-22). Phase starts at the stale onset.
+                        bad_link_alpha: stale.then(|| breathing_alpha(age - STALE_MS)),
+                        nick,
+                        zzz,
+                        idle_ms,
+                        in_game: peer_in_game,
+                        parked: false,
+                    });
                 }
-                scene.cursors.push(SceneCursor {
-                    x,
-                    y,
-                    color,
-                    click,
-                    // The cursor itself is never dimmed; the stale state is
-                    // conveyed by the breathing bad-link glyph alone (user
-                    // decision 2026-12-22). Phase starts at the stale onset.
-                    bad_link_alpha: stale.then(|| breathing_alpha(age - STALE_MS)),
-                    nick,
-                    zzz,
-                    idle_ms,
-                });
             }
         }
 
@@ -1711,9 +2353,170 @@ impl App {
                 // entry too, or a reused-id peer renders a phantom zZz.
                 self.asleep.remove(&session);
                 self.peer_offscreen.remove(&session);
+                self.peer_layouts.remove(&session);
+                self.peer_game_flags.remove(&session);
+                self.peer_park_pos.remove(&session);
+                self.net_stats.remove_peer(session);
+                if self.ball_remote_seq.is_some_and(|(s, _)| s == session) {
+                    self.ball_remote_seq = None;
+                }
+                self.dedup.forget(session);
+                #[cfg(feature = "dev")]
+                if let Some(dbg) = self.net_debug.as_mut() {
+                    dbg.remove_peer(session);
+                }
             }
             self.slots_dirty = true;
             self.sync_tray_status();
+        }
+        // Dev net-debug overlay: dual trajectories, deviation whiskers, snap
+        // vectors, error line, and throttled A/B telemetry HUD on primary.
+        #[cfg(feature = "dev")]
+        if let Some(dbg) = self.net_debug.as_mut() {
+            let hud_origin = primary_rect(&self.monitors).map(|r| (r.left, r.top));
+            let (overlay, needs_render) = dbg.build_overlay(
+                now,
+                (local_cursor.x as f32, local_cursor.y as f32),
+                hud_origin,
+            );
+            let local_moved =
+                cursor_prev.is_some_and(|(px, py, _)| px != local_cursor.x || py != local_cursor.y);
+            if needs_render || (local_moved && !overlay.error_vectors.is_empty()) {
+                moved = true;
+            }
+            scene.net_debug = Some(overlay);
+        }
+        // Opt-in top-left per-peer network stats HUD (todo 004): zero cost when hidden.
+        if self.net_stats_visible {
+            if self.net_stats_last_refresh_ms == 0
+                || now.saturating_sub(self.net_stats_last_refresh_ms) >= NET_STATS_REFRESH_MS
+            {
+                self.net_stats_last_refresh_ms = now;
+                let peer_meta: Vec<(u16, String, f32)> = self
+                    .peer_slots
+                    .iter()
+                    .map(|(&session, &slot)| {
+                        let nick = self
+                            .roster
+                            .nick(session)
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("#{session}"));
+                        let jitter = self.motions[slot].jitter_ewma_ms() as f32;
+                        (session, nick, jitter)
+                    })
+                    .collect();
+                let meta_refs: Vec<(u16, &str, f32)> = peer_meta
+                    .iter()
+                    .map(|(s, n, j)| (*s, n.as_str(), *j))
+                    .collect();
+                let next_lines =
+                    self.net_stats
+                        .build_hud_lines(now, self.config.relay_only, &meta_refs);
+                if next_lines != self.net_stats_cached_lines {
+                    self.net_stats_cached_lines = next_lines;
+                    moved = true;
+                }
+            }
+            if let Some(primary) = primary_rect(&self.monitors) {
+                scene.net_stats_hud = Some(SceneNetStatsHud {
+                    origin: (primary.left, primary.top),
+                    lines: self.net_stats_cached_lines.clone(),
+                });
+            }
+        }
+        // Bottom-right overlay toast for updater progress/status.
+        let current_toast = crate::updater::active_toast().and_then(|view| {
+            primary_rect(&self.monitors).map(|p| SceneToast {
+                origin: (p.left, p.top),
+                text: view.text,
+                progress: view.progress,
+                accent: view.accent,
+            })
+        });
+        if current_toast != self.last_toast {
+            if self.last_toast.is_some() && current_toast.is_none() {
+                self.overlay_had_content.fill(true);
+            }
+            self.last_toast = current_toast.clone();
+            moved = true;
+        }
+        scene.toast = current_toast;
+        // Room "Activities" ("Дела") tick + rendering (todos 007 + 008).
+        if let Some(primary) = primary_rect(&self.monitors) {
+            let primary_scale = self
+                .monitors
+                .iter()
+                .find(|m| m.primary)
+                .or_else(|| self.monitors.first())
+                .map(|m| m.scale)
+                .unwrap_or(1.0);
+            let self_sess = self.self_session.unwrap_or(0);
+            let lmb_down = (sample.buttons & BUTTON_LEFT) != 0;
+            let guest_rtt_ms = self
+                .activity
+                .guest_session()
+                .and_then(|s| self.net_stats.peer_rtt_ms(s));
+            let outbound = self.activity.tick(
+                now,
+                (sample.x, sample.y),
+                lmb_down,
+                primary,
+                primary_scale,
+                self_sess,
+                guest_rtt_ms,
+            );
+            if let Some(net) = &self.net {
+                for msg in outbound {
+                    net.send_activity(msg.kind, msg.op, msg.match_id, msg.data, msg.reliable);
+                }
+            }
+            let is_active = self.activity.is_active();
+            if is_active != self.activity_was_active {
+                self.activity_was_active = is_active;
+                crate::win::tray::set_activity_active(is_active);
+                self.overlay_had_content.fill(true);
+                moved = true;
+            }
+            if is_active {
+                moved = true;
+                let self_nick = self.config.nick.clone();
+                let nick_lookup = |s: u16| -> String {
+                    if Some(s) == self.self_session {
+                        if self_nick.is_empty() {
+                            "Вы".to_string()
+                        } else {
+                            self_nick.clone()
+                        }
+                    } else {
+                        self.roster
+                            .nick(s)
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| format!("#{s}"))
+                    }
+                };
+                if let Some(view) =
+                    self.activity
+                        .view(now, primary, primary_scale, self_sess, &nick_lookup)
+                {
+                    let (host_s, guest_s) = match &view {
+                        ActivityView::PingPong {
+                            host_session,
+                            guest_session,
+                            ..
+                        } => (*host_session, *guest_session),
+                        ActivityView::Billiards(bv) => (bv.host_session, bv.guest_session),
+                        ActivityView::Lobby { .. } => (self_sess, 0),
+                    };
+                    scene.activity = Some(SceneActivity {
+                        origin: (primary.left, primary.top),
+                        view,
+                        host_color: session_color(host_s),
+                        guest_color: session_color(guest_s),
+                        host_nick: nick_lookup(host_s),
+                        guest_nick: nick_lookup(guest_s),
+                    });
+                }
+            }
         }
         // Slot churn (PeerLeave or stale removal): one frame so the
         // removed cursor's last pixels get cleared.
@@ -1740,6 +2543,7 @@ impl App {
     /// the NAT path is re-established
     /// and the session reissued.
     fn handle_resume(&mut self) {
+        self.clear_activity();
         reset_receiver_state(
             &mut self.dedup,
             &mut self.motions,
@@ -1747,8 +2551,14 @@ impl App {
             &mut self.click_ms,
             &mut self.prev_buttons,
         );
-        self.last_sent = None;
-        self.last_sent_ms = 0;
+        self.pos_sender.reset();
+        #[cfg(feature = "dev")]
+        {
+            self.legacy_pos_sender.reset();
+            for m in &mut self.legacy_motions {
+                m.reset();
+            }
+        }
         // Peer AFK states are stale across the clock discontinuity.
         self.asleep.clear();
         // Stage 5.1: the ball returns to spawn and the in-flight wave +
@@ -1756,14 +2566,30 @@ impl App {
         let spawn = spawn_point(&self.monitors);
         self.ball = Ball::spawn(spawn.0, spawn.1);
         self.ball_prev = spawn;
+        self.ball_is_authority = false;
+        self.ball_was_moving = false;
+        self.ball_remote_seq = None;
         self.waves.clear();
         self.sparks.clear();
         self.cursor_prev = None;
         self.cursor_history.clear();
         self.blocked_edges.clear();
         self.peer_offscreen.clear();
+        self.peer_layouts.clear();
+        self.peer_game_flags.clear();
+        self.peer_park_pos.clear();
+        self.net_stats.clear();
+        self.game_state.reset();
+        self.last_sent_game_flags = 0;
+        self.ball_is_authority = false;
+        self.ball_was_moving = false;
+        self.ball_remote_seq = None;
         self.ripples.clear();
         self.droplets.clear();
+        #[cfg(feature = "dev")]
+        if let Some(dbg) = self.net_debug.as_mut() {
+            dbg.clear();
+        }
         // Dev sandbox: drop the in-flight highlights, reset the bot step
         // clock (the monotonic clock jumped), and re-prime the view inside
         // state silently. The bot itself persists (its step clamp absorbs
@@ -1839,10 +2665,19 @@ impl App {
                         &mut self.click_ms,
                         &mut self.prev_buttons,
                     );
+                    self.pos_sender.reset();
+                    #[cfg(feature = "dev")]
+                    {
+                        self.legacy_pos_sender.reset();
+                        for m in &mut self.legacy_motions {
+                            m.reset();
+                        }
+                    }
                     // Peer AFK states are unknown across a rejoin: drop them
                     // (peers re-announce via their next transition, and our
                     // re-send below).
                     self.asleep.clear();
+                    self.clear_activity();
                     // Stage 5.1: ball returns to spawn (peers' balls
                     // re-simulate from relayed events); wave + sparks drop.
                     // The ball teleports: force one full frame so its old
@@ -1855,13 +2690,28 @@ impl App {
                     self.cursor_history.clear();
                     self.blocked_edges.clear();
                     self.peer_offscreen.clear();
+                    self.peer_layouts.clear();
+                    self.peer_game_flags.clear();
+                    self.peer_park_pos.clear();
+                    self.net_stats.clear();
+                    self.last_sent_game_flags = 0;
+                    self.ball_is_authority = false;
+                    self.ball_was_moving = false;
+                    self.ball_remote_seq = None;
                     self.ripples.clear();
                     self.droplets.clear();
+                    #[cfg(feature = "dev")]
+                    if let Some(dbg) = self.net_debug.as_mut() {
+                        dbg.clear();
+                    }
                     self.overlay_had_content.fill(true);
                     // Discontinuity: force one frame so pre-rejoin pixels
                     // (stale cursors with bad-link glyphs, pruned slots)
                     // are cleared even when no peer moves afterwards.
                     self.slots_dirty = true;
+                    // Broadcast our spatial monitor layout so peers know where
+                    // our hard outer walls vs real transitions are (issues 007 + 009).
+                    self.send_local_layout();
                     // Broadcast our own AFK state so existing peers render
                     // our zZz even if we joined while already asleep.
                     if self.afk.is_asleep() {
@@ -1874,10 +2724,30 @@ impl App {
                 NetEvent::PeerJoin { session, nick } => {
                     self.ensure_peer(session);
                     self.roster.add(session, nick);
-                    // A joiner may reuse a previous session id; any asleep
-                    // or offscreen entry under it belongs to the departed holder.
+                    // A joiner may reuse a previous session id; any asleep,
+                    // offscreen, layout, or dedup entry belongs to the departed holder.
                     self.asleep.remove(&session);
                     self.peer_offscreen.remove(&session);
+                    self.peer_layouts.remove(&session);
+                    self.peer_game_flags.remove(&session);
+                    self.peer_park_pos.remove(&session);
+                    self.net_stats.remove_peer(session);
+                    self.activity.on_peer_leave(session);
+                    if self.ball_remote_seq.is_some_and(|(s, _)| s == session) {
+                        self.ball_remote_seq = None;
+                    }
+                    self.dedup.forget(session);
+                    #[cfg(feature = "dev")]
+                    if let Some(dbg) = self.net_debug.as_mut() {
+                        dbg.remove_peer(session);
+                    }
+                    // Share our spatial monitor layout with the newly joined peer.
+                    self.send_local_layout();
+                    // If we own the ball's latest state, share a snapshot so
+                    // the newcomer's ball immediately matches the room.
+                    if self.ball_is_authority {
+                        self.send_ball_snapshot(TOY_KIND_STATE, 0, 0);
+                    }
                     // Let the new peer see our current AFK state: if we are
                     // already asleep, they render our zZz for us.
                     if self.afk.is_asleep() {
@@ -1891,10 +2761,23 @@ impl App {
                     self.roster.remove(session);
                     self.peer_slots.remove(&session);
                     self.stale_watch.remove(&session);
-                    // Session ids get reused by the server: drop the asleep
-                    // and offscreen entries too.
+                    // Session ids get reused by the server: drop the asleep,
+                    // offscreen, layout, and dedup entries too.
                     self.asleep.remove(&session);
                     self.peer_offscreen.remove(&session);
+                    self.peer_layouts.remove(&session);
+                    self.peer_game_flags.remove(&session);
+                    self.peer_park_pos.remove(&session);
+                    self.net_stats.remove_peer(session);
+                    self.activity.on_peer_leave(session);
+                    if self.ball_remote_seq.is_some_and(|(s, _)| s == session) {
+                        self.ball_remote_seq = None;
+                    }
+                    self.dedup.forget(session);
+                    #[cfg(feature = "dev")]
+                    if let Some(dbg) = self.net_debug.as_mut() {
+                        dbg.remove_peer(session);
+                    }
                     // Ghost-clear: force one render frame so the departed
                     // cursor's pixels are erased even when no other peer
                     // moved this tick.
@@ -1906,9 +2789,11 @@ impl App {
                     monitor_idx,
                     x,
                     y,
+                    flags,
                     rel_x,
                     rel_y,
                     seq,
+                    ts_ms,
                 } => {
                     if !self.dedup.check_and_insert(session, seq) {
                         continue;
@@ -1918,12 +2803,38 @@ impl App {
                     };
                     let spans = self.monitor_spans();
                     let (px, py) = map_peer_spatial(&spans, monitor_idx, x, y, rel_x, rel_y);
-                    self.motions[slot].push(Sample {
-                        t_ms: now_ms,
+                    let s = Sample {
+                        recv_ms: now_ms,
+                        sender_ts_ms: ts_ms,
                         x: px,
                         y: py,
-                        seq: seq as u32,
-                    });
+                        seq,
+                    };
+                    #[cfg(feature = "dev")]
+                    let accepted = if self.is_legacy_netcode() {
+                        self.legacy_motions[slot].push(s)
+                    } else {
+                        self.motions[slot].push(s)
+                    };
+                    #[cfg(not(feature = "dev"))]
+                    let accepted = self.motions[slot].push(s);
+                    if update_peer_game_flags_if_accepted(
+                        &mut self.peer_game_flags,
+                        session,
+                        flags,
+                        accepted,
+                    ) {
+                        self.slots_dirty = true;
+                    }
+                    if accepted {
+                        self.net_stats.on_pos(session, now_ms);
+                    }
+                    #[cfg(feature = "dev")]
+                    if accepted {
+                        if let Some(dbg) = self.net_debug.as_mut() {
+                            dbg.record_pos(session, now_ms, px, py, seq);
+                        }
+                    }
                 }
                 NetEvent::PeerAfk {
                     session,
@@ -1950,17 +2861,22 @@ impl App {
                     x,
                     y,
                     impulse,
+                    rel_x,
+                    rel_y,
                     seq,
                 } => {
                     // Reliable/duplicate frame: dedup by (session, seq) like
-                    // AFK. The knock point maps onto the receiver topology;
-                    // the flash starts at the nearest membrane segment.
+                    // AFK. Map spatially and place on the nearest membrane
+                    // segment (outer wall or internal seam), suppressing
+                    // knocks from off-screen peers / distant walls (007+009).
                     if !self.dedup.check_and_insert(session, seq) {
                         continue;
                     }
-                    let (px, py) = map_peer_position(&self.monitor_spans(), monitor_idx, x, y);
-                    let Some((segment, _)) =
-                        membrane::nearest_segment(&self.membrane, px as i32, py as i32)
+                    let spans = self.monitor_spans();
+                    let (px, py) = map_peer_spatial(&spans, monitor_idx, x, y, rel_x, rel_y);
+                    let peer_inside = self.peer_offscreen.get(&session).and_then(|o| o.inside);
+                    let Some(segment) =
+                        select_peer_knock_segment(&self.membrane, px, py, peer_inside)
                     else {
                         continue;
                     };
@@ -1975,7 +2891,7 @@ impl App {
                     // fix round). DPI scale from the receiver monitor holding
                     // the mapped point.
                     let intensity = f32::from(impulse) / 255.0;
-                    let scale = locate_monitor(&self.monitor_spans(), px as i32, py as i32)
+                    let scale = locate_monitor(&spans, px as i32, py as i32)
                         .and_then(|idx| self.monitors.get(idx))
                         .map(|m| m.scale)
                         .unwrap_or(1.0);
@@ -1992,23 +2908,97 @@ impl App {
                         "peer {session} knock seg={segment} impulse={impulse}"
                     ));
                 }
-                NetEvent::PeerToy {
-                    kind, toy, ix, iy, ..
+                NetEvent::PeerLayout {
+                    session,
+                    rects,
+                    seq,
                 } => {
-                    // Stage 5.1: ball pushes only (grab/release land in 5.2).
-                    // Unreliable single send: no dedup needed. The relay
-                    // excludes the sender, so our own pushes never echo back.
-                    if kind == TOY_KIND_PUSH && toy == TOY_BALL {
-                        self.ball.apply_impulse(ix, iy);
+                    if !self.dedup.check_and_insert(session, seq) {
+                        continue;
                     }
+                    self.peer_layouts.insert(session, rects);
+                    self.slots_dirty = true;
+                }
+                NetEvent::PeerToy {
+                    session,
+                    kind,
+                    toy,
+                    rel_x,
+                    rel_y,
+                    vx,
+                    vy,
+                    seq,
+                    ..
+                } => {
+                    // Stage 5.1 / issue 008: authoritative spatial ball sync
+                    // (both PUSH and periodic STATE snapshots carry post-event
+                    // spatial position + velocity).
+                    if toy == TOY_BALL && (kind == TOY_KIND_PUSH || kind == TOY_KIND_STATE) {
+                        if !accept_ball_remote_seq(&mut self.ball_remote_seq, session, seq) {
+                            continue;
+                        }
+                        self.ball_is_authority = false;
+                        self.ball_was_moving = false;
+                        if let Some((tx, ty, tvx, tvy)) =
+                            self.ball_from_spatial(rel_x, rel_y, vx, vy)
+                        {
+                            self.ball.reconcile(tx, ty, tvx, tvy);
+                        }
+                    }
+                }
+                NetEvent::PeerLink {
+                    session,
+                    direct,
+                    rtt_ms,
+                    loss_pct,
+                } => {
+                    self.net_stats.on_link(session, direct, rtt_ms, loss_pct);
+                }
+                NetEvent::PeerActivity {
+                    session,
+                    kind,
+                    op,
+                    match_id,
+                    data,
+                    seq,
+                } => {
+                    let is_reliable = matches!(op, ACT_PROPOSE | ACT_JOIN | ACT_CANCEL);
+                    if is_reliable && !self.dedup.check_and_insert(session, seq) {
+                        continue;
+                    }
+                    let self_sess = self.self_session.unwrap_or(0);
+                    if let Some(reply) = self
+                        .activity
+                        .on_remote(session, kind, op, match_id, &data, seq, self_sess, now_ms)
+                    {
+                        if let Some(net) = &self.net {
+                            net.send_activity(
+                                reply.kind,
+                                reply.op,
+                                reply.match_id,
+                                reply.data,
+                                reply.reliable,
+                            );
+                        }
+                    }
+                    self.slots_dirty = true;
                 }
                 NetEvent::Refused { reason } => {
                     eprintln!("Tonaria: room join refused (reason {reason})");
                     self.self_session = None;
+                    self.clear_activity();
                     self.sync_tray_status();
                 }
             }
         }
+    }
+
+    /// Dev-only: true when `--net-debug` A/B mode is currently switched to OLD (legacy).
+    #[cfg(feature = "dev")]
+    fn is_legacy_netcode(&self) -> bool {
+        self.net_debug
+            .as_ref()
+            .is_some_and(|dbg| dbg.mode() == NetcodeMode::Old)
     }
 
     /// Motion slot for `session`, allocated on first sight.
@@ -2018,6 +3008,8 @@ impl App {
         }
         let slot = self.motions.len();
         self.motions.push(PeerMotion::new());
+        #[cfg(feature = "dev")]
+        self.legacy_motions.push(LegacyPeerMotion::new());
         self.prev_positions.push(None);
         self.click_ms.push(None);
         self.prev_buttons.push(0);
@@ -2039,24 +3031,41 @@ impl App {
             .collect()
     }
 
-    /// Event-driven local POS send: > 2 px movement gated to at most
-    /// POS_MIN_INTERVAL_MS (~30 Hz), plus a 150 ms keepalive while still
-    /// (PROTOCOL.md). Zero hooks: poll-based capture (MASTER_PLAN conflict 1).
-    /// The sample comes from the tick's single cursor poll.
+    /// Adaptive event-driven local POS send (issue 011): 60/45/30 Hz scaled by
+    /// room peer count, slow-drift throttle, sharp turn/brake bypass, 20 ms
+    /// stop-confirmation flush, and 150 ms idle keepalive. Zero hooks:
+    /// poll-based capture (MASTER_PLAN conflict 1).
     fn send_local_pos(&mut self, now_ms: u64, sample: input::CursorSample) {
-        let Some(net) = self.net.as_ref() else {
-            return;
-        };
-        let moved = self.last_sent.is_none_or(|(lx, ly)| {
-            (lx - sample.x).abs() > POS_MOVE_THRESHOLD_PX
-                || (ly - sample.y).abs() > POS_MOVE_THRESHOLD_PX
-        });
-        let min_interval = if moved {
-            POS_MIN_INTERVAL_MS
+        let gs = self.game_state.status();
+        let game_flags = (if gs.in_game { FLAG_IN_GAME } else { 0 })
+            | (if gs.captured { FLAG_GAME_CAPTURED } else { 0 });
+        let flags_changed = game_flags != self.last_sent_game_flags;
+
+        #[cfg(feature = "dev")]
+        let legacy = self.is_legacy_netcode();
+        #[cfg(not(feature = "dev"))]
+        let legacy = false;
+
+        let due = if flags_changed {
+            true
+        } else if gs.captured {
+            // Suppress dead-center jitter bursts while captured; send only
+            // low-rate keepalives so peers keep us alive in the parking bay.
+            now_ms.saturating_sub(self.last_park_keepalive_ms) >= PARK_KEEPALIVE_MS
+        } else if legacy {
+            #[cfg(feature = "dev")]
+            {
+                self.legacy_pos_sender
+                    .should_send(now_ms, sample.x, sample.y)
+            }
+            #[cfg(not(feature = "dev"))]
+            false
         } else {
-            POS_KEEPALIVE_MS
+            let peer_count = self.roster.len();
+            self.pos_sender
+                .should_send(now_ms, sample.x, sample.y, peer_count)
         };
-        if now_ms.saturating_sub(self.last_sent_ms) < min_interval {
+        if !due {
             return;
         }
         let spans = self.monitor_spans();
@@ -2067,9 +3076,26 @@ impl App {
         let (rel_x, rel_y) = primary_span(&spans)
             .map(|p| spatial_relative(&p, sample.x, sample.y))
             .unwrap_or((0, 0));
-        net.send_pos(idx as u8, nx, ny, sample.buttons, 0, rel_x, rel_y);
-        self.last_sent = Some((sample.x, sample.y));
-        self.last_sent_ms = now_ms;
+        if let Some(net) = self.net.as_ref() {
+            net.send_pos(
+                idx as u8,
+                nx,
+                ny,
+                if gs.captured { 0 } else { sample.buttons },
+                game_flags,
+                rel_x,
+                rel_y,
+            );
+            self.last_sent_game_flags = game_flags;
+            if gs.captured {
+                self.last_park_keepalive_ms = now_ms;
+            } else if legacy {
+                #[cfg(feature = "dev")]
+                self.legacy_pos_sender.mark_sent(now_ms, sample.x, sample.y);
+            } else {
+                self.pos_sender.mark_sent(now_ms, sample.x, sample.y);
+            }
+        }
     }
 
     /// Stage 5.1: local membrane knock (user spec round 4; press arm removed
@@ -2101,6 +3127,19 @@ impl App {
             edge_inward_distance(vertical, fixed, inward, sample.x, sample.y)
                 < membrane::HYSTERESIS_INWARD_PX
         });
+        // Internal monitor seam crossings use the soft liquid-membrane
+        // visual language (ripple + flying droplet), never a hard knock wave
+        // or sparks (issue 009).
+        if let Some((seg, hit)) =
+            membrane::detect_seam_crossing(&self.unsubdivided_seams, (px, py), (sample.x, sample.y))
+        {
+            let color = self
+                .self_session
+                .map(session_color)
+                .unwrap_or(KNOCK_FALLBACK_COLOR);
+            self.spawn_seam_transition(now_ms, seg, hit, (px, py), (sample.x, sample.y), color);
+            return;
+        }
         let blocked: Vec<membrane::EdgeLine> =
             self.blocked_edges.iter().map(|&(line, _)| line).collect();
         let Some(hit) = membrane::detect_knock(
@@ -2113,9 +3152,12 @@ impl App {
         ) else {
             return;
         };
-        let Some(net) = self.net.as_ref() else {
+        if hit.kind != membrane::KnockKind::Contact {
             return;
-        };
+        }
+        if self.net.is_none() {
+            return;
+        }
         // Monitor of the knock: the point lies ON a boundary; the cursor
         // came from `prev` (inside a monitor), so use that one, falling
         // back to the impact point itself.
@@ -2126,12 +3168,17 @@ impl App {
             return;
         };
         let (nx, ny) = local_normalized(&spans[idx], hit.x, hit.y);
+        let (rel_x, rel_y) = primary_span(&spans)
+            .map(|p| spatial_relative(&p, hit.x, hit.y))
+            .unwrap_or((0, 0));
         // Knock intensity from the mean perpendicular window speed (user
         // spec round 8): the LINEAR scale — brightness grows evenly with the
         // approach speed; the tight area comes from the quadratic radius.
         let intensity = knock_intensity(hit.speed_px_s);
         let impulse = (intensity * 255.0).round().clamp(1.0, 255.0) as u8;
-        net.send_knock(idx as u8, nx, ny, impulse);
+        if let Some(net) = self.net.as_ref() {
+            net.send_knock(idx as u8, nx, ny, impulse, rel_x, rel_y);
+        }
         // Block the struck wall's edge line on a contact knock (hysteresis):
         // it re-arms only once the cursor moves 10 px inside. The inward sign
         // is the side the cursor came from (its previous position) — robust
@@ -2187,6 +3234,54 @@ impl App {
         ));
     }
 
+    /// Broadcast our spatial monitor layout so peers know our real screen
+    /// bounds vs hard outer walls (issues 007 + 009).
+    fn send_local_layout(&self) {
+        if let Some(net) = &self.net {
+            let rects = encode_local_layout(&self.monitor_spans());
+            if !rects.is_empty() {
+                net.send_layout(rects);
+            }
+        }
+    }
+
+    /// Spawn a soft liquid-membrane seam transition (ripple + flying droplet,
+    /// issue 009) without hard knock sparks or wire `KNOCK`.
+    fn spawn_seam_transition(
+        &mut self,
+        now_ms: u64,
+        seg: membrane::Segment,
+        hit: (i32, i32),
+        prev: (i32, i32),
+        curr: (i32, i32),
+        color: (f32, f32, f32),
+    ) {
+        let hit_f = (hit.0 as f32, hit.1 as f32);
+        let (ra, rb) = offscreen::centered_segment(
+            (seg.ax as f32, seg.ay as f32),
+            (seg.bx as f32, seg.by as f32),
+            hit_f,
+            offscreen::RIPPLE_HALF_PX,
+        );
+        self.ripples.push(MembraneRipple {
+            a: ra,
+            b: rb,
+            color,
+            start_ms: now_ms,
+        });
+        let dx = (curr.0 - prev.0) as f32;
+        let dy = (curr.1 - prev.1) as f32;
+        let len = dx.hypot(dy);
+        if len >= 1e-3 {
+            self.droplets.push(PeerDroplet {
+                session: None,
+                color,
+                droplet: offscreen::Droplet::fly(hit_f, (dx / len, dy / len), now_ms),
+            });
+        }
+        self.slots_dirty = true;
+    }
+
     /// Stage 5.1: the local cursor pushes the ball (proximity + speed).
     /// The impulse is relayed (TOY_EVENT push, unreliable) so every client
     /// applies the same impulse to its local ball; the sender applies it
@@ -2197,9 +3292,9 @@ impl App {
         sample: input::CursorSample,
         cursor_prev: Option<(i32, i32, u64)>,
     ) {
-        let Some(net) = self.net.as_ref() else {
+        if self.net.is_none() {
             return;
-        };
+        }
         let Some((px, py, prev_ms)) = cursor_prev else {
             return;
         };
@@ -2231,23 +3326,102 @@ impl App {
         if ix == 0 && iy == 0 {
             return;
         }
-        // Wire position: the ball's monitor-local normalized coordinates
-        // (informational; the receiver simulates its own ball locally).
-        let spans = self.monitor_spans();
-        let (wire_x, wire_y) = (bx as i32, by as i32);
-        let Some(idx) = locate_monitor(&spans, wire_x, wire_y)
-            .or_else(|| locate_monitor(&spans, sample.x, sample.y))
-        else {
-            return;
-        };
-        let (nx, ny) = local_normalized(&spans[idx], wire_x, wire_y);
-        net.send_toy_push(TOY_BALL, idx as u8, nx, ny, ix, iy);
         // Immediate local feedback (no echo: the relay excludes the sender).
         self.ball.apply_impulse(ix, iy);
+        self.ball_is_authority = true;
+        self.ball_last_sync_ms = now_ms;
+        self.ball_was_moving = true;
+        self.ball_remote_seq = None;
+        self.send_ball_snapshot(TOY_KIND_PUSH, ix, iy);
         self.last_ball_push_ms = now_ms;
         toy_telemetry(&format!(
             "ball push ix={ix} iy={iy} (speed {speed:.0} px/s)"
         ));
+    }
+
+    /// Encode the current ball `(pos, vel)` in primary-relative spatial fixed-point.
+    fn ball_to_spatial(&self) -> Option<(u8, u16, u16, i16, i16, i16, i16)> {
+        let primary = primary_rect(&self.monitors)?;
+        let h = (primary.bottom - primary.top) as f32;
+        if h <= 0.0 {
+            return None;
+        }
+        let rel_x = rel_to_fixed((self.ball.x - primary.left as f32) / h);
+        let rel_y = rel_to_fixed((self.ball.y - primary.top as f32) / h);
+        let vx = vel_to_fixed(self.ball.vx / h);
+        let vy = vel_to_fixed(self.ball.vy / h);
+        let spans = self.monitor_spans();
+        let (bx, by) = (self.ball.x as i32, self.ball.y as i32);
+        let idx = locate_monitor(&spans, bx, by).unwrap_or(0);
+        let (nx, ny) = spans
+            .get(idx)
+            .map(|span| local_normalized(span, bx, by))
+            .unwrap_or((0, 0));
+        Some((idx as u8, nx, ny, rel_x, rel_y, vx, vy))
+    }
+
+    /// Decode authoritative spatial `(rel_x, rel_y, vx, vy)` into local scene
+    /// pixels clamped inside the local virtual bounds.
+    fn ball_from_spatial(
+        &self,
+        rel_x: i16,
+        rel_y: i16,
+        vx: i16,
+        vy: i16,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let primary = primary_rect(&self.monitors)?;
+        let h = (primary.bottom - primary.top) as f32;
+        if h <= 0.0 {
+            return None;
+        }
+        let mut x = primary.left as f32 + fixed_to_rel(rel_x) * h;
+        let mut y = primary.top as f32 + fixed_to_rel(rel_y) * h;
+        let bounds = virtual_rect(&self.monitors);
+        let left = bounds.left as f32 + crate::toy::BALL_RADIUS_PX;
+        let right = bounds.right as f32 - crate::toy::BALL_RADIUS_PX;
+        let top = bounds.top as f32 + crate::toy::BALL_RADIUS_PX;
+        let bottom = bounds.bottom as f32 - crate::toy::BALL_RADIUS_PX;
+        if right > left {
+            x = x.clamp(left, right);
+        }
+        if bottom > top {
+            y = y.clamp(top, bottom);
+        }
+        let tvx = fixed_to_vel(vx) * h;
+        let tvy = fixed_to_vel(vy) * h;
+        Some((x, y, tvx, tvy))
+    }
+
+    /// Send an authoritative ball push or state snapshot (issue 008).
+    fn send_ball_snapshot(&self, kind: u8, ix: i8, iy: i8) {
+        let Some(net) = self.net.as_ref() else {
+            return;
+        };
+        let Some((idx, nx, ny, rel_x, rel_y, vx, vy)) = self.ball_to_spatial() else {
+            return;
+        };
+        net.send_toy_event(kind, TOY_BALL, idx, nx, ny, ix, iy, rel_x, rel_y, vx, vy);
+    }
+
+    /// While this client is the ball authority (last pusher), stream periodic
+    /// `TOY_KIND_STATE` snapshots while moving and one final rest snapshot
+    /// when the ball settles (issue 008).
+    fn sync_ball_state(&mut self, now_ms: u64) {
+        if !self.ball_is_authority || self.net.is_none() {
+            return;
+        }
+        let moving = self.ball.speed() >= crate::toy::BALL_REST_SPEED;
+        if moving {
+            if now_ms.saturating_sub(self.ball_last_sync_ms) >= BALL_SYNC_INTERVAL_MS {
+                self.send_ball_snapshot(TOY_KIND_STATE, 0, 0);
+                self.ball_last_sync_ms = now_ms;
+            }
+            self.ball_was_moving = true;
+        } else if self.ball_was_moving {
+            self.send_ball_snapshot(TOY_KIND_STATE, 0, 0);
+            self.ball_last_sync_ms = now_ms;
+            self.ball_was_moving = false;
+        }
     }
 
     /// Spawn an independent impact (stage 5.1, RGB-strip model, user spec
@@ -2311,7 +3485,21 @@ impl App {
         // Sparks: gated + scaled by the SAME intensity (user spec round 9 —
         // light touches spawn none); fan strictly inside the screen around
         // the inward normal; seeded per impact (deterministic replay).
-        let toward = virtual_center(&self.monitors);
+        // For internal-seam knocks (a peer knocking their own wall that maps
+        // onto our monitor junction), bias the normal toward the primary
+        // monitor center so sparks fan into the shared screen.
+        let toward = if self.membrane[segment].seam {
+            primary_rect(&self.monitors)
+                .map(|r| {
+                    (
+                        (r.left + r.right) as f32 / 2.0,
+                        (r.top + r.bottom) as f32 / 2.0,
+                    )
+                })
+                .unwrap_or_else(|| virtual_center(&self.monitors))
+        } else {
+            virtual_center(&self.monitors)
+        };
         let normal = membrane::inward_normal(&self.membrane[segment], toward);
         let mut rng = sparks::Rng::new(
             now_ms.wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -2623,12 +3811,23 @@ impl App {
                 self.click_ms[slot] = Some(now_ms);
             }
             self.prev_buttons[slot] = emitted.buttons;
-            self.motions[slot].push(Sample {
-                t_ms: now_ms,
+            let s = Sample {
+                recv_ms: now_ms,
+                sender_ts_ms: now_ms as u16,
                 x: emitted.x,
                 y: emitted.y,
-                seq: emitted.seq,
-            });
+                seq: emitted.seq as u16,
+            };
+            let accepted = if self.is_legacy_netcode() {
+                self.legacy_motions[slot].push(s)
+            } else {
+                self.motions[slot].push(s)
+            };
+            if accepted {
+                if let Some(dbg) = self.net_debug.as_mut() {
+                    dbg.record_pos(session, now_ms, emitted.x, emitted.y, emitted.seq as u16);
+                }
+            }
         }
     }
 
@@ -2651,13 +3850,14 @@ impl App {
                     && y >= monitor.top as f32 - CULL_MARGIN
                     && y <= monitor.bottom as f32 + CULL_MARGIN
             };
+            let ball_in_monitor = scene.ball.is_some_and(|ball| in_monitor(ball.x, ball.y));
             // mut only in dev builds (the sandbox gate below reassigns).
             #[cfg_attr(not(feature = "dev"), allow(unused_mut))]
             let mut has = scene
                 .cursors
                 .iter()
                 .any(|cursor| in_monitor(cursor.x, cursor.y))
-                || (ball_moved && scene.ball.is_some_and(|ball| in_monitor(ball.x, ball.y)))
+                || (ball_moved && (ball_in_monitor || self.overlay_ball_drawn[index]))
                 || flash_glowing
                 // Live sparks on this monitor keep it rendering (demo
                 // feedback 2026-12-22: sparks "froze" when no other content
@@ -2676,12 +3876,24 @@ impl App {
                     .ripples
                     .iter()
                     .any(|r| in_monitor(r.ax, r.ay) || in_monitor(r.bx, r.by))
-                || scene.droplets.iter().any(|d| in_monitor(d.x, d.y));
+                || scene.droplets.iter().any(|d| in_monitor(d.x, d.y))
+                || scene
+                    .net_stats_hud
+                    .as_ref()
+                    .is_some_and(|h| h.origin == (monitor.left, monitor.top))
+                || scene
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| t.origin == (monitor.left, monitor.top))
+                || scene
+                    .activity
+                    .as_ref()
+                    .is_some_and(|a| a.origin == (monitor.left, monitor.top));
             // Dev sandbox: the frame, bot, or projection marker touching this
             // monitor keeps it rendering (the projection line can span both
             // monitors: each overlay draws its clipped portion).
             #[cfg(feature = "dev")]
-            if sandbox_touches(scene, monitor) {
+            if sandbox_touches(scene, monitor) || net_debug_touches(scene, monitor) {
                 has = true;
             }
             if has || self.overlay_had_content[index] {
@@ -2689,6 +3901,7 @@ impl App {
                 // regressions are caught by the probe and user checks.
                 let _ = overlay.render_scene(scene);
                 self.overlay_had_content[index] = has;
+                self.overlay_ball_drawn[index] = ball_in_monitor;
             }
         }
     }
@@ -2713,6 +3926,98 @@ mod resume_tests {
         prune_stale_slots(&mut slots, &[]);
         assert!(slots.is_empty());
     }
+
+    #[test]
+    fn ball_remote_seq_rejects_reordered_push_and_accepts_rejoined_session() {
+        use super::accept_ball_remote_seq;
+        let mut last = None;
+        assert!(accept_ball_remote_seq(&mut last, 1, 11)); // STATE seq=11 arrives first
+        assert!(!accept_ball_remote_seq(&mut last, 1, 10)); // late PUSH seq=10 rejected
+        assert_eq!(last, Some((1, 11)));
+        assert!(accept_ball_remote_seq(&mut last, 2, 1)); // different peer takes over
+        assert_eq!(last, Some((2, 1)));
+        // Pruning on PeerLeave/PeerJoin clears state so reused session seq=1 is accepted.
+        last = Some((1, 500));
+        if last.is_some_and(|(s, _)| s == 1) {
+            last = None;
+        }
+        assert!(accept_ball_remote_seq(&mut last, 1, 1));
+    }
+
+    #[test]
+    fn out_of_order_rejected_pos_does_not_overwrite_peer_game_flags() {
+        use super::update_peer_game_flags_if_accepted;
+        use crate::interp::{PeerMotion, Sample};
+        use tonaria_protocol::types::{FLAG_GAME_CAPTURED, FLAG_IN_GAME};
+        let mut motion = PeerMotion::new();
+        let mut flags_map = HashMap::new();
+
+        // Forward seq=101 enters game + captured.
+        let acc1 = motion.push(Sample {
+            recv_ms: 1000,
+            sender_ts_ms: 1000,
+            x: 500.0,
+            y: 500.0,
+            seq: 101,
+        });
+        assert!(acc1);
+        let changed1 = update_peer_game_flags_if_accepted(
+            &mut flags_map,
+            7,
+            FLAG_IN_GAME | FLAG_GAME_CAPTURED,
+            acc1,
+        );
+        assert!(changed1);
+        assert_eq!(flags_map[&7], FLAG_IN_GAME | FLAG_GAME_CAPTURED);
+
+        // UDP-reordered older seq=100 with flags=0 is rejected by PeerMotion::push
+        // and must NOT clear peer_game_flags.
+        let acc2 = motion.push(Sample {
+            recv_ms: 1010,
+            sender_ts_ms: 990,
+            x: 490.0,
+            y: 500.0,
+            seq: 100,
+        });
+        assert!(!acc2);
+        let changed2 = update_peer_game_flags_if_accepted(&mut flags_map, 7, 0, acc2);
+        assert!(!changed2);
+        assert_eq!(flags_map[&7], FLAG_IN_GAME | FLAG_GAME_CAPTURED);
+    }
+
+    #[test]
+    fn peer_knock_accepts_shared_seam_and_suppresses_interior_or_offscreen() {
+        use super::select_peer_knock_segment;
+        use crate::membrane;
+        let dual = membrane::build(&[
+            membrane::Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            membrane::Rect {
+                left: 1920,
+                top: 0,
+                right: 3840,
+                bottom: 1080,
+            },
+        ]);
+        // Single-monitor peer knocks its right wall (1920, 540), which is an
+        // internal seam on the dual-monitor receiver -> accepted on that seam.
+        let seam_seg =
+            select_peer_knock_segment(&dual, 1920.0, 540.0, Some(true)).expect("seam knock");
+        assert!(dual[seam_seg].seam);
+        // Narrower 4:3 peer knocks (1440, 540) inside receiver interior -> suppressed.
+        assert!(select_peer_knock_segment(&dual, 1440.0, 540.0, Some(true)).is_none());
+        // Distant off-screen monitor knock -> suppressed.
+        assert!(select_peer_knock_segment(&dual, 4200.0, 540.0, Some(true)).is_none());
+        // Off-screen peer -> suppressed even near an outer wall.
+        assert!(select_peer_knock_segment(&dual, 500.0, 0.0, Some(false)).is_none());
+        // Shared outer wall (top wall at y=0, within 24 px) -> accepted on outer segment.
+        let seg = select_peer_knock_segment(&dual, 500.0, 2.0, Some(true)).expect("outer wall");
+        assert!(!dual[seg].seam);
+    }
 }
 
 #[cfg(test)]
@@ -2734,14 +4039,16 @@ mod hardening_tests {
         assert!(dedup.check_and_insert(3, 40)); // pre-rejoin pair
         let mut motions = vec![PeerMotion::new()];
         assert!(motions[0].push(Sample {
-            t_ms: 0,
+            recv_ms: 0,
+            sender_ts_ms: 0,
             x: 1.0,
             y: 1.0,
             seq: 40
         }));
         // A replayed low seq is dropped by the warmed gate...
         assert!(!motions[0].push(Sample {
-            t_ms: 1,
+            recv_ms: 1,
+            sender_ts_ms: 1,
             x: 2.0,
             y: 2.0,
             seq: 5
@@ -2762,7 +4069,8 @@ mod hardening_tests {
         // restarting seq at 1 is accepted instead of false-dropped.
         assert!(dedup.check_and_insert(3, 40));
         assert!(motions[0].push(Sample {
-            t_ms: 2,
+            recv_ms: 2,
+            sender_ts_ms: 2,
             x: 3.0,
             y: 3.0,
             seq: 1
@@ -2779,14 +4087,16 @@ mod hardening_tests {
     fn stale_removals_lists_only_overaged_peers() {
         let mut old = PeerMotion::new();
         assert!(old.push(Sample {
-            t_ms: 0,
+            recv_ms: 0,
+            sender_ts_ms: 0,
             x: 0.0,
             y: 0.0,
             seq: 1
         }));
         let mut fresh = PeerMotion::new();
         assert!(fresh.push(Sample {
-            t_ms: 9_000,
+            recv_ms: 9_000,
+            sender_ts_ms: 9_000,
             x: 0.0,
             y: 0.0,
             seq: 1
@@ -3087,7 +4397,8 @@ mod tests {
         let mut prev_buttons = vec![1u8];
         // Warm the buffer with a high seq (as if the client had been running).
         assert!(motions[0].push(Sample {
-            t_ms: 0,
+            recv_ms: 0,
+            sender_ts_ms: 0,
             x: 0.0,
             y: 0.0,
             seq: 1000
@@ -3105,7 +4416,8 @@ mod tests {
             &mut prev_buttons,
         );
         assert!(motions[0].push(Sample {
-            t_ms: 1,
+            recv_ms: 1,
+            sender_ts_ms: 1,
             x: 1.0,
             y: 1.0,
             seq: 1
@@ -3113,5 +4425,113 @@ mod tests {
         assert_eq!(prev_positions[0], None);
         assert_eq!(click_ms[0], None);
         assert_eq!(prev_buttons[0], 0);
+    }
+
+    #[test]
+    fn net_debug_touches_gates_primary_hud_negative_monitors_and_crossing_segments() {
+        use crate::interp::PlaybackMode;
+        use crate::netdebug::{
+            DebugDot, DebugErrorVector, DebugSnap, DebugTrailSegment, NetDebugOverlay,
+        };
+
+        let left_mon = MonitorRect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+            primary: false,
+            scale: 1.0,
+        };
+        let primary_mon = MonitorRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            primary: true,
+            scale: 1.0,
+        };
+
+        // Absent net_debug -> false on all monitors.
+        let empty = Scene::default();
+        assert!(!net_debug_touches(&empty, left_mon));
+        assert!(!net_debug_touches(&empty, primary_mon));
+
+        // Primary-only HUD touches primary monitor only, not negative secondary.
+        let hud_scene = Scene {
+            net_debug: Some(NetDebugOverlay {
+                hud_origin: Some((0, 0)),
+                hud_lines: vec!["NET DEBUG".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(net_debug_touches(&hud_scene, primary_mon));
+        assert!(!net_debug_touches(&hud_scene, left_mon));
+
+        // Sync dot on negative secondary monitor touches secondary only.
+        let dot_scene = Scene {
+            net_debug: Some(NetDebugOverlay {
+                sync_dots: vec![DebugDot {
+                    x: -500.0,
+                    y: 400.0,
+                    alpha: 1.0,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(net_debug_touches(&dot_scene, left_mon));
+        assert!(!net_debug_touches(&dot_scene, primary_mon));
+
+        // Segment spanning across both monitors with endpoints outside the other
+        // still triggers both overlays.
+        let span_scene = Scene {
+            net_debug: Some(NetDebugOverlay {
+                trail_segments: vec![DebugTrailSegment {
+                    ax: -1000.0,
+                    ay: 500.0,
+                    bx: 1000.0,
+                    by: 500.0,
+                    mode: PlaybackMode::Predict,
+                    alpha: 1.0,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(net_debug_touches(&span_scene, left_mon));
+        assert!(net_debug_touches(&span_scene, primary_mon));
+
+        // Independent class gating: snap and error_vector each trigger on their own.
+        let snap_scene = Scene {
+            net_debug: Some(NetDebugOverlay {
+                snaps: vec![DebugSnap {
+                    ax: -200.0,
+                    ay: 100.0,
+                    bx: -150.0,
+                    by: 100.0,
+                    alpha: 1.0,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(net_debug_touches(&snap_scene, left_mon));
+        assert!(!net_debug_touches(&snap_scene, primary_mon));
+
+        let err_scene = Scene {
+            net_debug: Some(NetDebugOverlay {
+                error_vectors: vec![DebugErrorVector {
+                    ax: 50.0,
+                    ay: 50.0,
+                    bx: 200.0,
+                    by: 50.0,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!net_debug_touches(&err_scene, left_mon));
+        assert!(net_debug_touches(&err_scene, primary_mon));
     }
 }

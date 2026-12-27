@@ -20,11 +20,19 @@ pub const BALL_MAX_SPEED: f32 = 1600.0;
 /// Fixed integration step (ms): trajectories never depend on the render
 /// tick rate.
 pub const BALL_STEP_MS: u64 = 8;
+/// Cap per-tick integration time (ms) so modal stalls or clock hitches never
+/// launch the ball across monitors in one frame.
+pub const BALL_MAX_STEP_MS: u64 = 100;
 /// Below this speed the ball rests (px/s).
 pub const BALL_REST_SPEED: f32 = 6.0;
+/// Reconciliation errors at or below this distance (px) blend smoothly over
+/// [`BALL_BLEND_TAU_S`]; larger jumps snap cleanly.
+pub const BALL_BLEND_SNAP_PX: f32 = 140.0;
+/// Exponential decay time constant (s) for visual reconciliation offset.
+pub const BALL_BLEND_TAU_S: f32 = 0.06;
 
 /// The ball: position + velocity (scene px, px/s) with a fixed-step
-/// integrator.
+/// integrator and smooth visual reconciliation against authoritative snapshots.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ball {
     pub x: f32,
@@ -34,6 +42,9 @@ pub struct Ball {
     pub vy: f32,
     /// Unconsumed time below one fixed step (ms).
     pending_ms: u64,
+    /// Visual blend residual (px) added to `(x, y)` in [`Self::render_pos`].
+    offset_x: f32,
+    offset_y: f32,
 }
 
 impl Ball {
@@ -45,7 +56,101 @@ impl Ball {
             vx: 0.0,
             vy: 0.0,
             pending_ms: 0,
+            offset_x: 0.0,
+            offset_y: 0.0,
         }
+    }
+
+    /// Rendered position (scene px), including any active smooth-reconcile
+    /// blend offset.
+    pub fn render_pos(&self) -> (f32, f32) {
+        (self.x + self.offset_x, self.y + self.offset_y)
+    }
+
+    /// True while the ball is either moving or finishing a visual blend.
+    pub fn is_animating(&self) -> bool {
+        self.speed() >= BALL_REST_SPEED || self.offset_x.abs() > 0.25 || self.offset_y.abs() > 0.25
+    }
+
+    /// Reconcile local simulation against an authoritative state snapshot.
+    /// Small discrepancies blend smoothly; large jumps snap immediately.
+    pub fn reconcile(&mut self, target_x: f32, target_y: f32, target_vx: f32, target_vy: f32) {
+        if !target_x.is_finite()
+            || !target_y.is_finite()
+            || !target_vx.is_finite()
+            || !target_vy.is_finite()
+        {
+            return;
+        }
+        let (rx, ry) = self.render_pos();
+        let err_x = rx - target_x;
+        let err_y = ry - target_y;
+        let err = (err_x * err_x + err_y * err_y).sqrt();
+        self.x = target_x;
+        self.y = target_y;
+        self.vx = target_vx;
+        self.vy = target_vy;
+        self.clamp_speed();
+        if self.speed() < BALL_REST_SPEED {
+            self.vx = 0.0;
+            self.vy = 0.0;
+        }
+        self.pending_ms = 0;
+        if err <= BALL_BLEND_SNAP_PX {
+            self.offset_x = err_x;
+            self.offset_y = err_y;
+        } else {
+            self.offset_x = 0.0;
+            self.offset_y = 0.0;
+        }
+    }
+
+    /// Re-project the ball across a monitor topology/resolution change (e.g.
+    /// fullscreen game mode switch) preserving its primary-relative position,
+    /// then clamp inside the new virtual bounds (or `fallback` if degenerate).
+    pub fn remap_to_topology(
+        &mut self,
+        old_primary: Option<Rect>,
+        new_primary: Option<Rect>,
+        new_bounds: Rect,
+        fallback: (f32, f32),
+    ) {
+        if let (Some(old_p), Some(new_p)) = (old_primary, new_primary) {
+            let old_h = (old_p.bottom - old_p.top) as f32;
+            let new_h = (new_p.bottom - new_p.top) as f32;
+            if old_h > 0.0 && new_h > 0.0 {
+                let rel_x = (self.x - old_p.left as f32) / old_h;
+                let rel_y = (self.y - old_p.top as f32) / old_h;
+                self.x = new_p.left as f32 + rel_x * new_h;
+                self.y = new_p.top as f32 + rel_y * new_h;
+                let scale = new_h / old_h;
+                self.vx *= scale;
+                self.vy *= scale;
+                self.clamp_speed();
+            }
+        }
+        let left = new_bounds.left as f32 + BALL_RADIUS_PX;
+        let right = new_bounds.right as f32 - BALL_RADIUS_PX;
+        let top = new_bounds.top as f32 + BALL_RADIUS_PX;
+        let bottom = new_bounds.bottom as f32 - BALL_RADIUS_PX;
+        if right > left && bottom > top {
+            if self.x < left || self.x > right {
+                self.x = self.x.clamp(left, right);
+                self.vx = 0.0;
+            }
+            if self.y < top || self.y > bottom {
+                self.y = self.y.clamp(top, bottom);
+                self.vy = 0.0;
+            }
+        } else {
+            self.x = fallback.0;
+            self.y = fallback.1;
+            self.vx = 0.0;
+            self.vy = 0.0;
+        }
+        self.offset_x = 0.0;
+        self.offset_y = 0.0;
+        self.pending_ms = 0;
     }
 
     /// Current speed (px/s).
@@ -63,12 +168,26 @@ impl Ball {
     /// Integrate `elapsed_ms` in fixed sub-steps: move, drag, bounce off the
     /// virtual-screen bounds and the seam segments. Sub-step leftovers stay
     /// pending, so chunking the same total elapsed time never changes the
-    /// trajectory (determinism across clients).
+    /// trajectory (determinism across clients). Per-call `elapsed_ms` is capped
+    /// at [`BALL_MAX_STEP_MS`] to absorb modal stalls cleanly.
     pub fn step(&mut self, elapsed_ms: u64, bounds: Rect, seams: &[Segment]) {
-        self.pending_ms += elapsed_ms;
+        let clamped_ms = elapsed_ms.min(BALL_MAX_STEP_MS);
+        self.pending_ms += clamped_ms;
         while self.pending_ms >= BALL_STEP_MS {
             self.pending_ms -= BALL_STEP_MS;
             self.integrate_one_step(bounds, seams);
+        }
+        if clamped_ms > 0 && (self.offset_x != 0.0 || self.offset_y != 0.0) {
+            let dt = clamped_ms as f32 / 1000.0;
+            let decay = (-dt / BALL_BLEND_TAU_S).exp();
+            self.offset_x *= decay;
+            self.offset_y *= decay;
+            if self.offset_x.abs() < 0.25 {
+                self.offset_x = 0.0;
+            }
+            if self.offset_y.abs() < 0.25 {
+                self.offset_y = 0.0;
+            }
         }
     }
 
@@ -195,8 +314,10 @@ mod tests {
     fn drag_brings_the_ball_to_rest() {
         let mut ball = Ball::spawn(500.0, 500.0);
         ball.apply_impulse(10, 10);
-        // 10 seconds of coasting: well past the rest threshold.
-        ball.step(10_000, bounds(), &[]);
+        // 10 seconds of coasting in realistic ticks: well past the rest threshold.
+        for _ in 0..100 {
+            ball.step(100, bounds(), &[]);
+        }
         assert_eq!(ball.speed(), 0.0);
         assert!(ball.x.is_finite() && ball.y.is_finite());
     }
@@ -205,7 +326,9 @@ mod tests {
     fn wall_bounce_reflects_and_stays_inside() {
         let mut ball = Ball::spawn(950.0, 500.0);
         ball.apply_impulse(10, 0); // fast rightward
-        ball.step(3000, bounds(), &[]);
+        for _ in 0..30 {
+            ball.step(100, bounds(), &[]);
+        }
         assert!(ball.x <= 1000.0 - BALL_RADIUS_PX + 0.001);
         // The impulse reversed at the wall; residual motion is leftward or at rest.
         assert!(ball.vx <= 0.0);
@@ -217,7 +340,9 @@ mod tests {
         let seams = [seg(0, 500, 1000, 500, true)];
         let mut ball = Ball::spawn(500.0, 460.0);
         ball.apply_impulse(0, 10); // downward
-        ball.step(2000, bounds(), &seams);
+        for _ in 0..20 {
+            ball.step(100, bounds(), &seams);
+        }
         // The ball never crossed below the seam (radius-aware rest on top).
         assert!(ball.y <= 500.0 - BALL_RADIUS_PX + 0.001, "y={}", ball.y);
     }
@@ -228,26 +353,97 @@ mod tests {
         let seams = [seg(400, 300, 600, 300, false)];
         let mut ball = Ball::spawn(500.0, 250.0);
         ball.apply_impulse(0, 6); // downward through the outer segment
-        ball.step(2000, bounds(), &seams);
+        for _ in 0..20 {
+            ball.step(100, bounds(), &seams);
+        }
         assert!(ball.y > 300.0, "y={}", ball.y);
     }
 
     #[test]
     fn trajectories_are_chunk_rate_independent() {
-        // Same impulse + same total elapsed time, split differently: the
-        // fixed-step integrator yields the identical trajectory.
+        // Same impulse + same total elapsed time (within per-tick cap), split
+        // differently: the fixed-step integrator yields the identical trajectory.
         let seams = [seg(0, 500, 1000, 500, true)];
         let mut one_shot = Ball::spawn(500.0, 400.0);
         one_shot.apply_impulse(5, 9);
-        one_shot.step(2000, bounds(), &seams);
+        one_shot.step(80, bounds(), &seams);
 
         let mut chunked = Ball::spawn(500.0, 400.0);
         chunked.apply_impulse(5, 9);
-        for _ in 0..20 {
-            chunked.step(100, bounds(), &seams); // 20 x 100 ms = 2000 ms
+        for _ in 0..10 {
+            chunked.step(8, bounds(), &seams); // 10 x 8 ms = 80 ms
         }
 
         assert_eq!(one_shot, chunked);
+    }
+
+    #[test]
+    fn step_caps_huge_stall_dt() {
+        let mut capped = Ball::spawn(500.0, 500.0);
+        capped.apply_impulse(10, 0);
+        capped.step(5_000, bounds(), &[]);
+
+        let mut reference = Ball::spawn(500.0, 500.0);
+        reference.apply_impulse(10, 0);
+        reference.step(BALL_MAX_STEP_MS, bounds(), &[]);
+        assert_eq!(capped, reference);
+    }
+
+    #[test]
+    fn reconcile_blends_small_errors_and_snaps_large_jumps() {
+        let mut ball = Ball::spawn(500.0, 500.0);
+        ball.reconcile(540.0, 500.0, 0.0, 0.0);
+        // Immediate render position preserves continuity, then decays to target.
+        assert!((ball.render_pos().0 - 500.0).abs() < 0.01);
+        assert!(ball.is_animating());
+        for _ in 0..20 {
+            ball.step(30, bounds(), &[]);
+        }
+        assert!((ball.render_pos().0 - 540.0).abs() < 0.5);
+        assert!(!ball.is_animating());
+
+        // Large jump snaps immediately without residual offset.
+        ball.reconcile(900.0, 500.0, 0.0, 0.0);
+        assert_eq!(ball.render_pos(), (900.0, 500.0));
+        // Non-finite inputs are ignored.
+        ball.reconcile(f32::NAN, 100.0, 0.0, 0.0);
+        assert_eq!(ball.render_pos(), (900.0, 500.0));
+    }
+
+    #[test]
+    fn remap_to_topology_preserves_primary_relative_position_and_clamps() {
+        let old_primary = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let new_primary = Rect {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        let mut ball = Ball::spawn(960.0, 540.0); // center of 1080p primary
+        ball.remap_to_topology(
+            Some(old_primary),
+            Some(new_primary),
+            new_primary,
+            (640.0, 360.0),
+        );
+        assert!((ball.x - 640.0).abs() < 0.5);
+        assert!((ball.y - 360.0).abs() < 0.5);
+
+        // Ball outside new bounds gets clamped inside.
+        let mut outside = Ball::spawn(3000.0, 540.0);
+        outside.remap_to_topology(
+            Some(old_primary),
+            Some(new_primary),
+            new_primary,
+            (640.0, 360.0),
+        );
+        assert!(outside.x <= 1280.0 - BALL_RADIUS_PX + 0.01);
+        assert_eq!(outside.vx, 0.0);
     }
 
     #[test]

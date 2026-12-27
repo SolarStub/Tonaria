@@ -1,27 +1,29 @@
-//! Portable self-updater targeting `potato2236/Tonaria` GitHub Releases.
+//! Portable self-updater targeting `SolarStub/Tonaria` GitHub Releases.
 //!
 //! Pure manifest/semver/SHA-256/swap logic lives here (unit-tested); network
 //! I/O goes through [`crate::win::http::https_get`]. Runs strictly in a
-//! background thread — never blocks startup, never touches `%APPDATA%\Tonaria`,
+//! background thread — never blocks startup, never touches `config.toml`,
 //! and degrades silently when offline.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
 use crate::config::UpdateChannel;
 
 /// Public release repository (`owner/repo`).
-pub const PUBLIC_REPO: &str = "potato2236/Tonaria";
+pub const PUBLIC_REPO: &str = "SolarStub/Tonaria";
 /// Current compiled version from `Cargo.toml`.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const STABLE_MANIFEST_URL: &str =
-    "https://github.com/potato2236/Tonaria/releases/latest/download/latest.json";
+    "https://github.com/SolarStub/Tonaria/releases/latest/download/latest.json";
 const RELEASES_API_URL: &str =
-    "https://api.github.com/repos/potato2236/Tonaria/releases?per_page=10";
-const ALLOWED_URL_PREFIX: &str = "https://github.com/potato2236/Tonaria/releases/download/";
+    "https://api.github.com/repos/SolarStub/Tonaria/releases?per_page=10";
+const ALLOWED_URL_PREFIX: &str = "https://github.com/SolarStub/Tonaria/releases/download/";
 
 const MAX_JSON_BYTES: usize = 256 * 1024;
 const MAX_EXE_BYTES: usize = 16 * 1024 * 1024;
@@ -32,6 +34,101 @@ pub static RESTART_FOR_UPDATE: AtomicBool = AtomicBool::new(false);
 
 /// Prevents overlapping background update checks.
 static CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Auto-dismiss durations (ms) for transient toast outcomes.
+const UP_TO_DATE_TOAST_MS: u64 = 3_000;
+const ERROR_TOAST_MS: u64 = 4_000;
+
+/// Background updater status rendered as a compact bottom-right overlay toast.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpdateUiState {
+    Checking,
+    Downloading {
+        version: String,
+        /// `0.0..=1.0` when `Content-Length` is known, or `None` if unknown.
+        progress: Option<f32>,
+    },
+    Installing {
+        version: String,
+    },
+    UpToDate,
+    Error,
+}
+
+/// Formatted toast snapshot ready for `SceneToast`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToastView {
+    pub text: String,
+    pub progress: Option<f32>,
+    pub accent: (f32, f32, f32),
+}
+
+struct ToastSlot {
+    state: UpdateUiState,
+    updated_at: Instant,
+}
+
+static TOAST_STATE: Mutex<Option<ToastSlot>> = Mutex::new(None);
+
+fn set_toast(state: Option<UpdateUiState>) {
+    if let Ok(mut guard) = TOAST_STATE.lock() {
+        *guard = state.map(|s| ToastSlot {
+            state: s,
+            updated_at: Instant::now(),
+        });
+    }
+}
+
+/// Pure formatting + auto-dismiss check for [`UpdateUiState`].
+pub fn format_toast(state: &UpdateUiState, age_ms: u64) -> Option<ToastView> {
+    match state {
+        UpdateUiState::Checking => Some(ToastView {
+            text: "Проверка обновлений…".to_string(),
+            progress: None,
+            accent: (0.76, 0.88, 1.0),
+        }),
+        UpdateUiState::Downloading { version, progress } => {
+            let pct = progress
+                .map(|p| format!(" {}%", (p.clamp(0.0, 1.0) * 100.0).round() as u32))
+                .unwrap_or_default();
+            Some(ToastView {
+                text: format!("Загрузка {version}…{pct}"),
+                progress: Some(progress.unwrap_or(0.0).clamp(0.0, 1.0)),
+                accent: (0.45, 0.85, 1.0),
+            })
+        }
+        UpdateUiState::Installing { version } => Some(ToastView {
+            text: format!("Установка {version}…"),
+            progress: Some(1.0),
+            accent: (0.55, 0.96, 0.72),
+        }),
+        UpdateUiState::UpToDate => (age_ms < UP_TO_DATE_TOAST_MS).then(|| ToastView {
+            text: "У вас последняя версия".to_string(),
+            progress: None,
+            accent: (0.55, 0.96, 0.72),
+        }),
+        UpdateUiState::Error => (age_ms < ERROR_TOAST_MS).then(|| ToastView {
+            text: "Не удалось проверить обновления".to_string(),
+            progress: None,
+            accent: (1.0, 0.62, 0.45),
+        }),
+    }
+}
+
+/// Snapshot the currently visible update toast (returns `None` when idle or
+/// after a transient toast expires).
+pub fn active_toast() -> Option<ToastView> {
+    let mut guard = TOAST_STATE.lock().ok()?;
+    let slot = guard.as_ref()?;
+    let age_ms = slot.updated_at.elapsed().as_millis() as u64;
+    match format_toast(&slot.state, age_ms) {
+        Some(view) => Some(view),
+        None => {
+            *guard = None;
+            None
+        }
+    }
+}
 
 /// Parsed `latest.json` release manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,17 +152,39 @@ pub fn cleanup_old_exe() {
 }
 
 /// Spawn a non-blocking background check (and apply if a newer version exists).
-pub fn spawn_check(channel: UpdateChannel) {
+/// When `manual` is `true` (user clicked "Проверить обновления"), progress and
+/// up-to-date/error outcomes are surfaced as a bottom-right overlay toast;
+/// startup checks (`manual == false`) stay silent unless an update downloads.
+pub fn spawn_check(channel: UpdateChannel, manual: bool) {
     if CHECK_IN_FLIGHT.swap(true, Ordering::AcqRel) {
         return;
     }
+    if manual {
+        set_toast(Some(UpdateUiState::Checking));
+    }
     std::thread::spawn(move || {
-        let _ = check_and_apply(channel);
+        match check_and_apply(channel) {
+            Ok(true) => {} // RESTART_FOR_UPDATE set; keep Installing toast until exit
+            Ok(false) => {
+                if manual {
+                    set_toast(Some(UpdateUiState::UpToDate));
+                } else {
+                    set_toast(None);
+                }
+            }
+            Err(_) => {
+                if manual {
+                    set_toast(Some(UpdateUiState::Error));
+                } else {
+                    set_toast(None);
+                }
+            }
+        }
         CHECK_IN_FLIGHT.store(false, Ordering::Release);
     });
 }
 
-fn check_and_apply(channel: UpdateChannel) -> Result<(), String> {
+fn check_and_apply(channel: UpdateChannel) -> Result<bool, String> {
     let manifest_url = match channel {
         UpdateChannel::Stable => STABLE_MANIFEST_URL.to_string(),
         UpdateChannel::Beta => {
@@ -83,15 +202,30 @@ fn check_and_apply(channel: UpdateChannel) -> Result<(), String> {
     let manifest = parse_manifest(manifest_text)?;
 
     if !is_newer_version(CURRENT_VERSION, &manifest.version) {
-        return Ok(());
+        return Ok(false);
     }
 
-    let exe_bytes = crate::win::http::https_get(&manifest.url, MAX_EXE_BYTES)?;
+    let ver = manifest.version.clone();
+    set_toast(Some(UpdateUiState::Downloading {
+        version: ver.clone(),
+        progress: Some(0.0),
+    }));
+    let exe_bytes =
+        crate::win::http::https_get_with_progress(&manifest.url, MAX_EXE_BYTES, |got, total| {
+            let progress = total.map(|t| (got as f32 / t.max(1) as f32).clamp(0.0, 1.0));
+            set_toast(Some(UpdateUiState::Downloading {
+                version: ver.clone(),
+                progress,
+            }));
+        })?;
+    set_toast(Some(UpdateUiState::Installing {
+        version: manifest.version.clone(),
+    }));
     let current_exe =
         std::env::current_exe().map_err(|err| format!("resolve current exe: {err}"))?;
     apply_downloaded_exe(&current_exe, &exe_bytes, &manifest.sha256)?;
     RESTART_FOR_UPDATE.store(true, Ordering::Release);
-    Ok(())
+    Ok(true)
 }
 
 /// Compute lowercase hex SHA-256 digest of `bytes`.
@@ -296,16 +430,18 @@ mod tests {
                 "channel": "main",
                 "asset": "Tonaria.exe",
                 "sha256": "{valid_sha}",
-                "url": "https://github.com/potato2236/Tonaria/releases/download/v0.2.0/Tonaria.exe"
+                "url": "https://github.com/SolarStub/Tonaria/releases/download/v0.2.0/Tonaria.exe"
             }}"#
         );
         let m = parse_manifest(&json).expect("valid manifest");
         assert_eq!(m.version, "0.2.0");
         assert_eq!(m.sha256, valid_sha);
 
-        // Untrusted host must fail.
-        let evil = json.replace("potato2236/Tonaria", "evil/Tonaria");
+        // Untrusted host or legacy owner must fail.
+        let evil = json.replace("SolarStub/Tonaria", "evil/Tonaria");
         assert!(parse_manifest(&evil).is_err());
+        let legacy = json.replace("SolarStub/Tonaria", "potato2236/Tonaria");
+        assert!(parse_manifest(&legacy).is_err());
 
         // Short sha256 must fail.
         let bad_sha = json.replace(&valid_sha, "1234");
@@ -316,14 +452,14 @@ mod tests {
     fn extracts_latest_json_url_from_github_releases_array() {
         let api = r#"[
           {"tag_name":"v0.2.0-beta.1","assets":[
-            {"browser_download_url":"https://github.com/potato2236/Tonaria/releases/download/v0.2.0-beta.1/Tonaria.exe"},
-            {"browser_download_url":"https://github.com/potato2236/Tonaria/releases/download/v0.2.0-beta.1/latest.json"}
+            {"browser_download_url":"https://github.com/SolarStub/Tonaria/releases/download/v0.2.0-beta.1/Tonaria.exe"},
+            {"browser_download_url":"https://github.com/SolarStub/Tonaria/releases/download/v0.2.0-beta.1/latest.json"}
           ]}
         ]"#;
         assert_eq!(
             extract_latest_json_url(api).as_deref(),
             Some(
-                "https://github.com/potato2236/Tonaria/releases/download/v0.2.0-beta.1/latest.json"
+                "https://github.com/SolarStub/Tonaria/releases/download/v0.2.0-beta.1/latest.json"
             )
         );
     }
@@ -354,5 +490,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_toast_renders_progress_and_auto_dismisses_transient_outcomes() {
+        let dl = format_toast(
+            &UpdateUiState::Downloading {
+                version: "0.1.1-beta.2".into(),
+                progress: Some(0.42),
+            },
+            500,
+        )
+        .expect("downloading toast");
+        assert!(dl.text.contains("0.1.1-beta.2"));
+        assert!(dl.text.contains("42%"));
+        assert_eq!(dl.progress, Some(0.42));
+
+        let inst = format_toast(
+            &UpdateUiState::Installing {
+                version: "0.1.1-beta.2".into(),
+            },
+            0,
+        )
+        .expect("installing toast");
+        assert_eq!(inst.progress, Some(1.0));
+
+        assert!(format_toast(&UpdateUiState::UpToDate, 1000).is_some());
+        assert!(format_toast(&UpdateUiState::UpToDate, UP_TO_DATE_TOAST_MS).is_none());
+        assert!(format_toast(&UpdateUiState::Error, 1000).is_some());
+        assert!(format_toast(&UpdateUiState::Error, ERROR_TOAST_MS).is_none());
     }
 }

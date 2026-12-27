@@ -3,12 +3,19 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/tonaria.ico");
     let version = env!("CARGO_PKG_VERSION");
-    let manifest = MANIFEST_TEMPLATE.replace("{{VERSION}}", version);
+    // Windows SxS `<assemblyIdentity version="...">` requires strictly numeric
+    // `major.minor.patch.build`; strip any `-prerelease` or `+build` suffix.
+    let numeric_version = version.split(['-', '+']).next().unwrap_or("0.1.0");
+    let manifest = MANIFEST_TEMPLATE.replace("{{VERSION}}", numeric_version);
     let mut res = winres::WindowsResource::new();
     res.set_icon("assets/tonaria.ico");
     res.set("ProductName", "Tonaria");
+    res.set("CompanyName", "SolarStub");
     res.set("FileDescription", "Tonaria — quiet desktop presence");
-    res.set("LegalCopyright", "Copyright (c) 2026 potato2236");
+    res.set(
+        "LegalCopyright",
+        "Copyright (c) 2026 SolarStub (potato2236)",
+    );
     res.set_manifest(&manifest);
     if let Err(err) = res.compile() {
         eprintln!("winres: {err}");

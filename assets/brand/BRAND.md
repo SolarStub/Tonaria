@@ -54,4 +54,4 @@ loud"*).
 The **Tonaria** name, logo, and canonical icon assets in `assets/brand/` and
 `client/assets/` are **not** granted for free rebranding alongside the source
 code license (`LICENSE`). Forks or derivative distributions must replace the
-name and icon unless expressly authorized by `potato2236`.
+name and icon unless expressly authorized by `SolarStub (potato2236)`.
