@@ -44,8 +44,8 @@ use crate::win::monitors::{enumerate, MonitorRect};
 use crate::win::overlay::OverlayWindow;
 use tonaria_protocol::normalize::{fixed_to_rel, fixed_to_vel, rel_to_fixed, vel_to_fixed};
 use tonaria_protocol::types::{
-    ACT_CANCEL, ACT_JOIN, ACT_PROPOSE, AFK_ASLEEP, AFK_AWAKE, FLAG_GAME_CAPTURED, FLAG_IN_GAME,
-    TOY_BALL, TOY_IMPULSE_SCALE, TOY_KIND_PUSH, TOY_KIND_STATE,
+    ACT_CANCEL, ACT_JOIN, ACT_PROPOSE, AFK_ASLEEP, AFK_AWAKE, BUTTON_LEFT, FLAG_GAME_CAPTURED,
+    FLAG_IN_GAME, TOY_BALL, TOY_IMPULSE_SCALE, TOY_KIND_PUSH, TOY_KIND_STATE,
 };
 use tonaria_protocol::SpatialRect;
 
@@ -1533,6 +1533,28 @@ impl App {
             }
             self.slots_dirty = true;
         }
+        if crate::win::tray::BILLIARDS_DIRTY.swap(false, Ordering::Relaxed) {
+            let now_btn = monotonic_ms();
+            if !self.activity.is_active() {
+                if let Some(self_session) = self.self_session {
+                    if let Some(msg) =
+                        self.activity
+                            .propose(ActivityKind::Billiards, self_session, now_btn)
+                    {
+                        if let Some(net) = &self.net {
+                            net.send_activity(
+                                msg.kind,
+                                msg.op,
+                                msg.match_id,
+                                msg.data,
+                                msg.reliable,
+                            );
+                        }
+                        self.slots_dirty = true;
+                    }
+                }
+            }
+        }
         if crate::win::tray::NET_STATS_DIRTY.swap(false, Ordering::Relaxed) {
             self.net_stats_visible = !self.net_stats_visible;
             crate::win::tray::set_net_stats_checked(self.net_stats_visible);
@@ -2429,9 +2451,15 @@ impl App {
                 .map(|m| m.scale)
                 .unwrap_or(1.0);
             let self_sess = self.self_session.unwrap_or(0);
-            let outbound =
-                self.activity
-                    .tick(now, (sample.x, sample.y), primary, primary_scale, self_sess);
+            let lmb_down = (sample.buttons & BUTTON_LEFT) != 0;
+            let outbound = self.activity.tick(
+                now,
+                (sample.x, sample.y),
+                lmb_down,
+                primary,
+                primary_scale,
+                self_sess,
+            );
             if let Some(net) = &self.net {
                 for msg in outbound {
                     net.send_activity(msg.kind, msg.op, msg.match_id, msg.data, msg.reliable);
@@ -2471,6 +2499,7 @@ impl App {
                             guest_session,
                             ..
                         } => (*host_session, *guest_session),
+                        ActivityView::Billiards(bv) => (bv.host_session, bv.guest_session),
                         ActivityView::Lobby { .. } => (self_sess, 0),
                     };
                     scene.activity = Some(SceneActivity {

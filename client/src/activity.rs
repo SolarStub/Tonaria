@@ -11,9 +11,13 @@
 //! monitor (~65% height). OS cursor is never locked (`ClipCursor` forbidden):
 //! the paddle tracks the cursor's Y coordinate along a virtual vertical rail.
 
+use crate::billiards::{
+    decode_aim_input, encode_aim_input, table_rect, BilliardsPhase, BilliardsSnapshot,
+    BilliardsState, BilliardsView, SHOT_DWELL_MS,
+};
 use crate::membrane::Rect;
 use tonaria_protocol::types::{
-    ACTIVITY_PING_PONG, ACT_CANCEL, ACT_INPUT, ACT_JOIN, ACT_PROPOSE, ACT_STATE,
+    ACTIVITY_BILLIARDS, ACTIVITY_PING_PONG, ACT_CANCEL, ACT_INPUT, ACT_JOIN, ACT_PROPOSE, ACT_STATE,
 };
 
 /// Default winning score for a Ping-Pong match.
@@ -38,6 +42,15 @@ pub const CANCELLED_MATCH_TTL_MS: u64 = 10_000;
 /// Remote (guest/spectator) staleness timeout (ms): drop back to `Idle` if
 /// the authoritative host stops sending `ACT_STATE` snapshots.
 pub const REMOTE_STATE_TIMEOUT_MS: u64 = 5_000;
+/// Lag-compensation grace window (ms) on the host after the ball passes the
+/// right (guest) paddle line, giving a high-RTT guest's local hit confirmation
+/// time to arrive before awarding a goal.
+pub const GUEST_HIT_GRACE_MS: f32 = 180.0;
+/// Cooldown (ms) after a guest's local client-side paddle bounce so one
+/// approach cannot emit duplicate hit confirmations.
+const GUEST_BOUNCE_COOLDOWN_MS: f32 = 250.0;
+/// Generous paddle vertical catch margin multiplier (in ball radii).
+const PADDLE_CATCH_MULT: f32 = 1.35;
 
 /// Court aspect ratio (width / height).
 pub const COURT_ASPECT: f32 = 16.0 / 9.0;
@@ -74,18 +87,21 @@ const VEL_SCALE: f32 = 2_048.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityKind {
     PingPong,
+    Billiards,
 }
 
 impl ActivityKind {
     pub fn to_wire(self) -> u8 {
         match self {
             Self::PingPong => ACTIVITY_PING_PONG,
+            Self::Billiards => ACTIVITY_BILLIARDS,
         }
     }
 
     pub fn from_wire(raw: u8) -> Option<Self> {
         match raw {
             ACTIVITY_PING_PONG => Some(Self::PingPong),
+            ACTIVITY_BILLIARDS => Some(Self::Billiards),
             _ => None,
         }
     }
@@ -93,6 +109,7 @@ impl ActivityKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::PingPong => "Пинг-понг",
+            Self::Billiards => "Бильярд",
         }
     }
 }
@@ -298,6 +315,7 @@ pub enum ActivityView {
         /// Post-match rematch dwell circle `(cx, cy, radius, progress, label)`.
         rematch_zone: Option<(f32, f32, f32, f32, String)>,
     },
+    Billiards(BilliardsView),
 }
 
 /// Internal lobby state.
@@ -346,6 +364,15 @@ struct PingPongState {
     last_input_seq: Option<u16>,
     /// Monotonic timestamp (ms) of the last accepted host `ACT_STATE` (guest/spectator).
     last_remote_state_ms: u64,
+    /// Lag compensation: host grace timer (ms) before scoring a goal past the
+    /// guest's paddle (0 = inactive), waiting for guest hit confirmation.
+    guest_grace_ms: f32,
+    /// Lag compensation: monotonic hit counter sent by guest (`1..=255`).
+    local_hit_seq: u8,
+    /// Lag compensation: last guest `hit_seq` already applied by host.
+    last_confirmed_hit_seq: u8,
+    /// Lag compensation: guest cooldown (ms) after local client-side bounce.
+    guest_bounce_cooldown_ms: f32,
     /// Smooth visual correction offset for guest ball interpolation.
     err_x: f32,
     err_y: f32,
@@ -386,6 +413,10 @@ impl PingPongState {
             last_state_seq: None,
             last_input_seq: None,
             last_remote_state_ms: now_ms,
+            guest_grace_ms: 0.0,
+            local_hit_seq: 0,
+            last_confirmed_hit_seq: 0,
+            guest_bounce_cooldown_ms: 0.0,
             err_x: 0.0,
             err_y: 0.0,
         }
@@ -406,6 +437,8 @@ impl PingPongState {
         self.rematch_dwell_ms = 0.0;
         self.rematch_sent = false;
         self.accum_s = 0.0;
+        self.guest_grace_ms = 0.0;
+        self.guest_bounce_cooldown_ms = 0.0;
         self.err_x = 0.0;
         self.err_y = 0.0;
     }
@@ -480,6 +513,21 @@ impl PingPongState {
     /// One fixed-step ball integration. Returns `true` on paddle hit or score.
     fn step_ball_fixed(&mut self, dt: f32) -> bool {
         let mut hit_or_score = false;
+
+        // If waiting in the lag-compensation grace window for a guest hit
+        // confirmation, count down before awarding a goal to the host.
+        if self.guest_grace_ms > 0.0 {
+            self.guest_grace_ms -= dt * 1000.0;
+            if self.guest_grace_ms <= 0.0 {
+                self.guest_grace_ms = 0.0;
+                self.score_host = self.score_host.saturating_add(1);
+                self.serve_to_right = true;
+                self.finish_or_pause();
+                return true;
+            }
+            return false;
+        }
+
         self.ball_x += self.ball_vx * dt;
         self.ball_y += self.ball_vy * dt;
 
@@ -497,7 +545,8 @@ impl PingPongState {
         if self.ball_vx < 0.0
             && self.ball_x - BALL_RADIUS_X <= left_face
             && self.ball_x >= PADDLE_HOST_X - PADDLE_HALF_W
-            && (self.ball_y - self.paddle_host_y).abs() <= PADDLE_HALF_H + BALL_RADIUS_Y
+            && (self.ball_y - self.paddle_host_y).abs()
+                <= PADDLE_HALF_H + BALL_RADIUS_Y * PADDLE_CATCH_MULT
         {
             self.ball_x = left_face + BALL_RADIUS_X;
             let rel = ((self.ball_y - self.paddle_host_y) / PADDLE_HALF_H).clamp(-1.0, 1.0);
@@ -514,32 +563,74 @@ impl PingPongState {
         if self.ball_vx > 0.0
             && self.ball_x + BALL_RADIUS_X >= right_face
             && self.ball_x <= PADDLE_GUEST_X + PADDLE_HALF_W
-            && (self.ball_y - self.paddle_guest_y).abs() <= PADDLE_HALF_H + BALL_RADIUS_Y
+            && (self.ball_y - self.paddle_guest_y).abs()
+                <= PADDLE_HALF_H + BALL_RADIUS_Y * PADDLE_CATCH_MULT
         {
-            self.ball_x = right_face - BALL_RADIUS_X;
-            let rel = ((self.ball_y - self.paddle_guest_y) / PADDLE_HALF_H).clamp(-1.0, 1.0);
-            let speed = (self.ball_vx.hypot(self.ball_vy / COURT_ASPECT) * HIT_SPEED_MULT)
-                .clamp(SERVE_SPEED, MAX_BALL_SPEED);
-            let angle = rel * 0.88;
-            self.ball_vx = -speed * angle.cos();
-            self.ball_vy = speed * angle.sin() * COURT_ASPECT;
+            self.bounce_off_guest_paddle(self.ball_y, self.paddle_guest_y);
             hit_or_score = true;
         }
 
-        // Goal check.
+        // Goal check: left goal is immediate (host is local); right goal opens
+        // a brief lag-compensation grace window for the guest's hit-confirm.
         if self.ball_x < -BALL_RADIUS_X {
             self.score_guest = self.score_guest.saturating_add(1);
             self.serve_to_right = false;
             self.finish_or_pause();
             hit_or_score = true;
         } else if self.ball_x > 1.0 + BALL_RADIUS_X {
-            self.score_host = self.score_host.saturating_add(1);
-            self.serve_to_right = true;
-            self.finish_or_pause();
-            hit_or_score = true;
+            self.guest_grace_ms = GUEST_HIT_GRACE_MS;
         }
 
         hit_or_score
+    }
+
+    /// Apply a right-paddle (guest) bounce with clamped deflection angle and speedup.
+    fn bounce_off_guest_paddle(&mut self, hit_ball_y: f32, paddle_y: f32) {
+        let right_face = PADDLE_GUEST_X - PADDLE_HALF_W;
+        self.ball_x = right_face - BALL_RADIUS_X;
+        self.ball_y = hit_ball_y.clamp(BALL_RADIUS_Y, 1.0 - BALL_RADIUS_Y);
+        let rel = ((self.ball_y - paddle_y) / PADDLE_HALF_H).clamp(-1.0, 1.0);
+        let speed = (self.ball_vx.hypot(self.ball_vy / COURT_ASPECT) * HIT_SPEED_MULT)
+            .clamp(SERVE_SPEED, MAX_BALL_SPEED);
+        let angle = rel * 0.88;
+        self.ball_vx = -speed * angle.cos();
+        self.ball_vy = speed * angle.sin() * COURT_ASPECT;
+        self.guest_grace_ms = 0.0;
+    }
+
+    /// Guest-side client hit detection: when the ball reaches the guest's
+    /// local paddle on their own screen, immediately bounce locally (zero
+    /// perceived lag) and return `(hit_seq, hit_ball_y)` to confirm to host.
+    fn check_guest_local_bounce(&mut self, dt_s: f32) -> Option<(u8, f32)> {
+        if self.guest_bounce_cooldown_ms > 0.0 {
+            self.guest_bounce_cooldown_ms =
+                (self.guest_bounce_cooldown_ms - dt_s * 1000.0).max(0.0);
+        }
+        if self.phase != MatchPhase::Playing
+            || self.ball_vx <= 0.0
+            || self.guest_bounce_cooldown_ms > 0.0
+        {
+            return None;
+        }
+        let vis_x = self.ball_x + self.err_x;
+        let vis_y = self.ball_y + self.err_y;
+        let right_face = PADDLE_GUEST_X - PADDLE_HALF_W;
+        if vis_x + BALL_RADIUS_X >= right_face
+            && vis_x <= PADDLE_GUEST_X + PADDLE_HALF_W
+            && (vis_y - self.paddle_guest_y).abs()
+                <= PADDLE_HALF_H + BALL_RADIUS_Y * PADDLE_CATCH_MULT
+        {
+            self.bounce_off_guest_paddle(vis_y, self.paddle_guest_y);
+            self.err_x = 0.0;
+            self.err_y = 0.0;
+            self.guest_bounce_cooldown_ms = GUEST_BOUNCE_COOLDOWN_MS;
+            self.local_hit_seq = self.local_hit_seq.wrapping_add(1);
+            if self.local_hit_seq == 0 {
+                self.local_hit_seq = 1;
+            }
+            return Some((self.local_hit_seq, self.ball_y));
+        }
+        None
     }
 
     fn finish_or_pause(&mut self) {
@@ -564,7 +655,8 @@ impl PingPongState {
     /// Guest/spectator local dead-reckoning + smooth error decay between snapshots.
     fn step_remote(&mut self, dt_s: f32) {
         if self.phase == MatchPhase::Playing {
-            self.ball_x = (self.ball_x + self.ball_vx * dt_s).clamp(0.0, 1.0);
+            self.ball_x = (self.ball_x + self.ball_vx * dt_s)
+                .clamp(-BALL_RADIUS_X * 3.0, 1.0 + BALL_RADIUS_X * 3.0);
             self.ball_y =
                 (self.ball_y + self.ball_vy * dt_s).clamp(BALL_RADIUS_Y, 1.0 - BALL_RADIUS_Y);
         }
@@ -579,6 +671,8 @@ impl PingPongState {
         }
     }
 
+    /// If the guest just performed a local client-side bounce, ignore older
+    /// in-flight host snapshots still moving right until the host confirms.
     fn apply_snapshot(&mut self, snap: PingPongSnapshot, local_is_guest: bool) {
         let phase_changed = self.phase != snap.phase;
         let vis_x = self.ball_x + self.err_x;
@@ -589,10 +683,18 @@ impl PingPongState {
         self.score_host = snap.score_host;
         self.score_guest = snap.score_guest;
         self.target_score = snap.target_score;
-        self.ball_x = snap.ball_x;
-        self.ball_y = snap.ball_y;
-        self.ball_vx = snap.ball_vx;
-        self.ball_vy = snap.ball_vy;
+        let preserve_local_bounce = local_is_guest
+            && !phase_changed
+            && snap.phase == MatchPhase::Playing
+            && self.guest_bounce_cooldown_ms > 0.0
+            && self.ball_vx < 0.0
+            && snap.ball_vx > 0.0;
+        if !preserve_local_bounce {
+            self.ball_x = snap.ball_x;
+            self.ball_y = snap.ball_y;
+            self.ball_vx = snap.ball_vx;
+            self.ball_vy = snap.ball_vy;
+        }
         self.paddle_host_y = snap.paddle_host_y;
         if !local_is_guest {
             self.paddle_guest_y = snap.paddle_guest_y;
@@ -603,11 +705,12 @@ impl PingPongState {
         if phase_changed {
             self.err_x = 0.0;
             self.err_y = 0.0;
+            self.guest_bounce_cooldown_ms = 0.0;
             if snap.phase == MatchPhase::Countdown {
                 self.rematch_dwell_ms = 0.0;
                 self.rematch_sent = false;
             }
-        } else {
+        } else if !preserve_local_bounce {
             let dx = vis_x - self.ball_x;
             let dy = vis_y - self.ball_y;
             if dx.hypot(dy) < 0.25 {
@@ -638,6 +741,7 @@ enum ActivityInternal {
     Idle,
     Lobby(LobbyState),
     PingPong(PingPongState),
+    Billiards(BilliardsState),
 }
 
 impl ActivityManager {
@@ -707,6 +811,7 @@ impl ActivityManager {
             ActivityInternal::Idle => return None,
             ActivityInternal::Lobby(l) => (l.kind.to_wire(), l.match_id),
             ActivityInternal::PingPong(p) => (ACTIVITY_PING_PONG, p.match_id),
+            ActivityInternal::Billiards(b) => (ACTIVITY_BILLIARDS, b.match_id),
         };
         self.state = ActivityInternal::Idle;
         self.record_cancelled(match_id, now_ms);
@@ -726,6 +831,9 @@ impl ActivityManager {
             ActivityInternal::Lobby(l) => l.host_session == session,
             ActivityInternal::PingPong(p) => {
                 p.host_session == session || p.guest_session == session
+            }
+            ActivityInternal::Billiards(b) => {
+                b.host_session == session || b.guest_session == session
             }
         };
         if should_clear {
@@ -756,6 +864,7 @@ impl ActivityManager {
                     ActivityInternal::Idle => true,
                     ActivityInternal::Lobby(l) => l.host_session == sender,
                     ActivityInternal::PingPong(p) => p.phase == MatchPhase::Finished,
+                    ActivityInternal::Billiards(b) => b.phase == BilliardsPhase::Finished,
                 };
                 if accept {
                     self.state = ActivityInternal::Lobby(LobbyState {
@@ -777,18 +886,39 @@ impl ActivityManager {
                         && l.host_session == self_session
                         && sender != self_session =>
                 {
-                    let mut pp =
-                        PingPongState::new(match_id, self_session, sender, l.target_score, now_ms);
-                    pp.last_sync_ms = now_ms;
-                    let snap = pp.snapshot().encode();
-                    self.state = ActivityInternal::PingPong(pp);
-                    Some(OutboundActivity {
-                        kind: ACTIVITY_PING_PONG,
-                        op: ACT_STATE,
-                        match_id,
-                        data: snap,
-                        reliable: false,
-                    })
+                    match l.kind {
+                        ActivityKind::PingPong => {
+                            let mut pp = PingPongState::new(
+                                match_id,
+                                self_session,
+                                sender,
+                                l.target_score,
+                                now_ms,
+                            );
+                            pp.last_sync_ms = now_ms;
+                            let snap = pp.snapshot().encode();
+                            self.state = ActivityInternal::PingPong(pp);
+                            Some(OutboundActivity {
+                                kind: ACTIVITY_PING_PONG,
+                                op: ACT_STATE,
+                                match_id,
+                                data: snap,
+                                reliable: false,
+                            })
+                        }
+                        ActivityKind::Billiards => {
+                            let bb = BilliardsState::new(match_id, self_session, sender, now_ms);
+                            let snap = bb.snapshot().encode();
+                            self.state = ActivityInternal::Billiards(bb);
+                            Some(OutboundActivity {
+                                kind: ACTIVITY_BILLIARDS,
+                                op: ACT_STATE,
+                                match_id,
+                                data: snap,
+                                reliable: false,
+                            })
+                        }
+                    }
                 }
                 ActivityInternal::PingPong(p)
                     if p.match_id == match_id
@@ -809,6 +939,25 @@ impl ActivityManager {
                         reliable: false,
                     })
                 }
+                ActivityInternal::Billiards(b)
+                    if b.match_id == match_id
+                        && b.host_session == self_session
+                        && b.phase == BilliardsPhase::Finished
+                        && sender == b.guest_session =>
+                {
+                    b.rematch_mask |= 0b10;
+                    if b.rematch_mask == 0b11 {
+                        b.reset_round();
+                    }
+                    b.last_sync_ms = now_ms;
+                    Some(OutboundActivity {
+                        kind: ACTIVITY_BILLIARDS,
+                        op: ACT_STATE,
+                        match_id,
+                        data: b.snapshot().encode(),
+                        reliable: false,
+                    })
+                }
                 _ => None,
             },
             ACT_CANCEL => {
@@ -821,6 +970,10 @@ impl ActivityManager {
                         p.match_id == match_id
                             && (p.host_session == sender || p.guest_session == sender)
                     }
+                    ActivityInternal::Billiards(b) => {
+                        b.match_id == match_id
+                            && (b.host_session == sender || b.guest_session == sender)
+                    }
                 };
                 if matches_id {
                     self.state = ActivityInternal::Idle;
@@ -828,88 +981,212 @@ impl ActivityManager {
                 }
                 None
             }
-            ACT_STATE => {
-                let snap = PingPongSnapshot::decode(data)?;
-                // Reject degenerate sessions and frames not sent by the
-                // claimed host (prevents spoofing/hijacking).
-                if snap.host_session == 0
-                    || snap.guest_session == 0
-                    || snap.host_session == snap.guest_session
-                    || snap.host_session != sender
-                    || self_session == snap.host_session
-                {
-                    return None;
-                }
-                let local_is_guest = self_session == snap.guest_session;
-                match &mut self.state {
-                    ActivityInternal::PingPong(p)
-                        if p.match_id == match_id && p.host_session == sender =>
+            ACT_STATE => match act_kind {
+                ActivityKind::PingPong => {
+                    let snap = PingPongSnapshot::decode(data)?;
+                    // Reject degenerate sessions and frames not sent by the
+                    // claimed host (prevents spoofing/hijacking).
+                    if snap.host_session == 0
+                        || snap.guest_session == 0
+                        || snap.host_session == snap.guest_session
+                        || snap.host_session != sender
+                        || self_session == snap.host_session
                     {
-                        if let Some(prev) = p.last_state_seq {
-                            if !seq_newer_u16(seq, prev) {
+                        return None;
+                    }
+                    let local_is_guest = self_session == snap.guest_session;
+                    match &mut self.state {
+                        ActivityInternal::PingPong(p)
+                            if p.match_id == match_id && p.host_session == sender =>
+                        {
+                            if let Some(prev) = p.last_state_seq {
+                                if !seq_newer_u16(seq, prev) {
+                                    return None;
+                                }
+                            }
+                            p.last_state_seq = Some(seq);
+                            p.last_remote_state_ms = now_ms;
+                            p.apply_snapshot(snap, local_is_guest);
+                        }
+                        ActivityInternal::Lobby(l)
+                            if l.match_id == match_id && l.host_session == sender =>
+                        {
+                            let mut pp = PingPongState::new(
+                                match_id,
+                                snap.host_session,
+                                snap.guest_session,
+                                snap.target_score,
+                                now_ms,
+                            );
+                            pp.last_state_seq = Some(seq);
+                            pp.apply_snapshot(snap, local_is_guest);
+                            self.state = ActivityInternal::PingPong(pp);
+                        }
+                        ActivityInternal::Idle => {
+                            if self.is_cancelled(match_id, now_ms) {
                                 return None;
                             }
+                            // Spectator joining mid-match.
+                            let mut pp = PingPongState::new(
+                                match_id,
+                                snap.host_session,
+                                snap.guest_session,
+                                snap.target_score,
+                                now_ms,
+                            );
+                            pp.last_state_seq = Some(seq);
+                            pp.apply_snapshot(snap, local_is_guest);
+                            self.state = ActivityInternal::PingPong(pp);
                         }
-                        p.last_state_seq = Some(seq);
-                        p.last_remote_state_ms = now_ms;
-                        p.apply_snapshot(snap, local_is_guest);
+                        _ => {}
                     }
-                    ActivityInternal::Lobby(l)
-                        if l.match_id == match_id && l.host_session == sender =>
+                    None
+                }
+                ActivityKind::Billiards => {
+                    let snap = BilliardsSnapshot::decode(data)?;
+                    if snap.host_session == 0
+                        || snap.guest_session == 0
+                        || snap.host_session == snap.guest_session
+                        || snap.host_session != sender
+                        || self_session == snap.host_session
                     {
-                        let mut pp = PingPongState::new(
-                            match_id,
-                            snap.host_session,
-                            snap.guest_session,
-                            snap.target_score,
-                            now_ms,
-                        );
-                        pp.last_state_seq = Some(seq);
-                        pp.apply_snapshot(snap, local_is_guest);
-                        self.state = ActivityInternal::PingPong(pp);
+                        return None;
                     }
-                    ActivityInternal::Idle => {
-                        if self.is_cancelled(match_id, now_ms) {
-                            return None;
+                    let local_is_turn = self_session == snap.guest_session && snap.turn == 2;
+                    match &mut self.state {
+                        ActivityInternal::Billiards(b)
+                            if b.match_id == match_id && b.host_session == sender =>
+                        {
+                            if let Some(prev) = b.last_state_seq {
+                                if !seq_newer_u16(seq, prev) {
+                                    return None;
+                                }
+                            }
+                            b.last_state_seq = Some(seq);
+                            b.last_remote_state_ms = now_ms;
+                            b.apply_snapshot(snap, local_is_turn);
                         }
-                        // Spectator joining mid-match.
-                        let mut pp = PingPongState::new(
-                            match_id,
-                            snap.host_session,
-                            snap.guest_session,
-                            snap.target_score,
-                            now_ms,
-                        );
-                        pp.last_state_seq = Some(seq);
-                        pp.apply_snapshot(snap, local_is_guest);
-                        self.state = ActivityInternal::PingPong(pp);
-                    }
-                    _ => {}
-                }
-                None
-            }
-            ACT_INPUT => {
-                if data.len() != 2 {
-                    return None;
-                }
-                let paddle_y = decode_u16_norm(u16::from_le_bytes([data[0], data[1]]))
-                    .clamp(PADDLE_HALF_H, 1.0 - PADDLE_HALF_H);
-                if let ActivityInternal::PingPong(p) = &mut self.state {
-                    if p.match_id == match_id
-                        && p.host_session == self_session
-                        && p.guest_session == sender
-                    {
-                        if let Some(prev) = p.last_input_seq {
-                            if !seq_newer_u16(seq, prev) {
+                        ActivityInternal::Lobby(l)
+                            if l.match_id == match_id && l.host_session == sender =>
+                        {
+                            let mut bb = BilliardsState::new(
+                                match_id,
+                                snap.host_session,
+                                snap.guest_session,
+                                now_ms,
+                            );
+                            bb.last_state_seq = Some(seq);
+                            bb.apply_snapshot(snap, local_is_turn);
+                            self.state = ActivityInternal::Billiards(bb);
+                        }
+                        ActivityInternal::Idle => {
+                            if self.is_cancelled(match_id, now_ms) {
                                 return None;
                             }
+                            let mut bb = BilliardsState::new(
+                                match_id,
+                                snap.host_session,
+                                snap.guest_session,
+                                now_ms,
+                            );
+                            bb.last_state_seq = Some(seq);
+                            bb.apply_snapshot(snap, local_is_turn);
+                            self.state = ActivityInternal::Billiards(bb);
                         }
-                        p.last_input_seq = Some(seq);
-                        p.paddle_guest_y = paddle_y;
+                        _ => {}
                     }
+                    None
                 }
-                None
-            }
+            },
+            ACT_INPUT => match act_kind {
+                ActivityKind::PingPong => {
+                    if data.len() != 2 && data.len() != 4 {
+                        return None;
+                    }
+                    let paddle_y = decode_u16_norm(u16::from_le_bytes([data[0], data[1]]))
+                        .clamp(PADDLE_HALF_H, 1.0 - PADDLE_HALF_H);
+                    let hit_confirm = if data.len() == 4 && data[2] != 0 {
+                        Some((data[2], f32::from(data[3]) / 255.0))
+                    } else {
+                        None
+                    };
+                    if let ActivityInternal::PingPong(p) = &mut self.state {
+                        if p.match_id == match_id
+                            && p.host_session == self_session
+                            && p.guest_session == sender
+                        {
+                            if let Some(prev) = p.last_input_seq {
+                                if !seq_newer_u16(seq, prev) {
+                                    return None;
+                                }
+                            }
+                            p.last_input_seq = Some(seq);
+                            p.paddle_guest_y = paddle_y;
+
+                            // Lag compensation: accept guest's local hit confirmation
+                            // when the ball is approaching or inside the grace window.
+                            if let Some((hit_seq, hit_ball_y)) = hit_confirm {
+                                if hit_seq != p.last_confirmed_hit_seq
+                                    && p.phase == MatchPhase::Playing
+                                    && ((p.ball_vx > 0.0 && p.ball_x >= 0.55)
+                                        || p.guest_grace_ms > 0.0)
+                                    && (hit_ball_y - paddle_y).abs()
+                                        <= PADDLE_HALF_H + BALL_RADIUS_Y * 1.8
+                                {
+                                    p.last_confirmed_hit_seq = hit_seq;
+                                    p.bounce_off_guest_paddle(hit_ball_y, paddle_y);
+                                    p.last_sync_ms = now_ms;
+                                    return Some(OutboundActivity {
+                                        kind: ACTIVITY_PING_PONG,
+                                        op: ACT_STATE,
+                                        match_id,
+                                        data: p.snapshot().encode(),
+                                        reliable: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    None
+                }
+                ActivityKind::Billiards => {
+                    let (shoot, angle, power) = decode_aim_input(data)?;
+                    if let ActivityInternal::Billiards(b) = &mut self.state {
+                        if b.match_id == match_id
+                            && b.host_session == self_session
+                            && b.guest_session == sender
+                            && b.phase == BilliardsPhase::Aiming
+                            && b.turn == 2
+                        {
+                            // Reliable `shoot=true` bypasses unreliable preview `last_input_seq`
+                            // so a 300 ms retry can never be dropped behind a newer `shoot=false`
+                            // preview; `apply_shot` transitions out of `Aiming`, naturally
+                            // deduplicating duplicate shot retries.
+                            if !shoot {
+                                if let Some(prev) = b.last_input_seq {
+                                    if !seq_newer_u16(seq, prev) {
+                                        return None;
+                                    }
+                                }
+                                b.last_input_seq = Some(seq);
+                            }
+                            b.aim_angle = angle;
+                            b.aim_power = power;
+                            if shoot && b.apply_shot(angle, power) {
+                                b.last_sync_ms = now_ms;
+                                return Some(OutboundActivity {
+                                    kind: ACTIVITY_BILLIARDS,
+                                    op: ACT_STATE,
+                                    match_id,
+                                    data: b.snapshot().encode(),
+                                    reliable: false,
+                                });
+                            }
+                        }
+                    }
+                    None
+                }
+            },
             _ => None,
         }
     }
@@ -920,6 +1197,7 @@ impl ActivityManager {
         &mut self,
         now_ms: u64,
         cursor: (i32, i32),
+        lmb_down: bool,
         primary: Rect,
         scale: f32,
         self_session: u16,
@@ -1041,21 +1319,39 @@ impl ActivityManager {
                     p.step_remote(dt_s);
                     if is_guest {
                         p.paddle_guest_y = norm_y;
-                        let moved = (norm_y - p.last_sent_paddle_y).abs() > 0.002;
-                        if p.phase != MatchPhase::Finished
-                            && (moved || now_ms.saturating_sub(p.last_input_ms) >= 120)
-                            && now_ms.saturating_sub(p.last_input_ms) >= INPUT_SYNC_INTERVAL_MS
-                        {
+                        // Lag compensation: detect local paddle hit on guest's screen
+                        // and confirm immediately to host (4-byte ACT_INPUT).
+                        if let Some((hit_seq, hit_ball_y)) = p.check_guest_local_bounce(dt_s) {
                             p.last_input_ms = now_ms;
                             p.last_sent_paddle_y = norm_y;
-                            let wire_y = encode_u16_norm(norm_y).to_le_bytes().to_vec();
+                            let mut payload = Vec::with_capacity(4);
+                            payload.extend_from_slice(&encode_u16_norm(norm_y).to_le_bytes());
+                            payload.push(hit_seq);
+                            payload.push((hit_ball_y.clamp(0.0, 1.0) * 255.0).round() as u8);
                             out.push(OutboundActivity {
                                 kind: ACTIVITY_PING_PONG,
                                 op: ACT_INPUT,
                                 match_id: p.match_id,
-                                data: wire_y,
+                                data: payload,
                                 reliable: false,
                             });
+                        } else {
+                            let moved = (norm_y - p.last_sent_paddle_y).abs() > 0.002;
+                            if p.phase != MatchPhase::Finished
+                                && (moved || now_ms.saturating_sub(p.last_input_ms) >= 120)
+                                && now_ms.saturating_sub(p.last_input_ms) >= INPUT_SYNC_INTERVAL_MS
+                            {
+                                p.last_input_ms = now_ms;
+                                p.last_sent_paddle_y = norm_y;
+                                let wire_y = encode_u16_norm(norm_y).to_le_bytes().to_vec();
+                                out.push(OutboundActivity {
+                                    kind: ACTIVITY_PING_PONG,
+                                    op: ACT_INPUT,
+                                    match_id: p.match_id,
+                                    data: wire_y,
+                                    reliable: false,
+                                });
+                            }
                         }
 
                         // Post-match rematch dwell for guest.
@@ -1077,6 +1373,131 @@ impl ActivityManager {
                                 }
                             } else {
                                 p.rematch_dwell_ms = (p.rematch_dwell_ms - dt_s * 2000.0).max(0.0);
+                            }
+                        }
+                    }
+                }
+            }
+            ActivityInternal::Billiards(b) => {
+                let table = table_rect(primary);
+                let is_host = b.host_session == self_session;
+                let is_guest = b.guest_session == self_session;
+                let lmb_just_pressed = lmb_down && !b.prev_lmb_down;
+                b.prev_lmb_down = lmb_down;
+
+                if is_host {
+                    let mut important = false;
+                    if b.phase == BilliardsPhase::Aiming && b.turn == 1 {
+                        if let Some((ang, pow)) =
+                            b.update_local_aim(cursor, lmb_just_pressed, table, scale, dt_s)
+                        {
+                            if b.apply_shot(ang, pow) {
+                                important = true;
+                            }
+                        }
+                    }
+                    if b.step_host(dt_s) {
+                        important = true;
+                    }
+
+                    // Host post-match rematch dwell.
+                    if b.phase == BilliardsPhase::Finished && !b.rematch_sent {
+                        let (zx, zy, zr) = rematch_zone(table, scale);
+                        let inside = ((cursor.0 as f32 - zx).hypot(cursor.1 as f32 - zy)) <= zr;
+                        if inside {
+                            b.rematch_dwell_ms =
+                                (b.rematch_dwell_ms + dt_s * 1000.0).min(DWELL_CONFIRM_MS as f32);
+                            if b.rematch_dwell_ms >= DWELL_CONFIRM_MS as f32 {
+                                b.rematch_sent = true;
+                                b.rematch_mask |= 0b01;
+                                if b.rematch_mask == 0b11 {
+                                    b.reset_round();
+                                }
+                                important = true;
+                            }
+                        } else {
+                            b.rematch_dwell_ms = (b.rematch_dwell_ms - dt_s * 2000.0).max(0.0);
+                        }
+                    }
+
+                    if b.phase == BilliardsPhase::Finished && b.results_timer_ms <= 0.0 {
+                        let match_id = b.match_id;
+                        self.state = ActivityInternal::Idle;
+                        out.push(OutboundActivity {
+                            kind: ACTIVITY_BILLIARDS,
+                            op: ACT_CANCEL,
+                            match_id,
+                            data: Vec::new(),
+                            reliable: true,
+                        });
+                        return out;
+                    }
+
+                    let sync_ms = if b.phase == BilliardsPhase::Rolling {
+                        STATE_SYNC_INTERVAL_MS
+                    } else {
+                        65
+                    };
+                    if important || now_ms.saturating_sub(b.last_sync_ms) >= sync_ms {
+                        b.last_sync_ms = now_ms;
+                        out.push(OutboundActivity {
+                            kind: ACTIVITY_BILLIARDS,
+                            op: ACT_STATE,
+                            match_id: b.match_id,
+                            data: b.snapshot().encode(),
+                            reliable: false,
+                        });
+                    }
+                } else {
+                    if now_ms.saturating_sub(b.last_remote_state_ms) >= REMOTE_STATE_TIMEOUT_MS {
+                        self.state = ActivityInternal::Idle;
+                        return out;
+                    }
+                    if is_guest {
+                        if b.phase == BilliardsPhase::Aiming && b.turn == 2 && !b.shot_sent_pending
+                        {
+                            if let Some((ang, pow)) =
+                                b.update_local_aim(cursor, lmb_just_pressed, table, scale, dt_s)
+                            {
+                                b.shot_sent_pending = true;
+                                b.last_input_ms = now_ms;
+                                out.push(OutboundActivity {
+                                    kind: ACTIVITY_BILLIARDS,
+                                    op: ACT_INPUT,
+                                    match_id: b.match_id,
+                                    data: encode_aim_input(true, ang, pow),
+                                    reliable: true,
+                                });
+                            } else if now_ms.saturating_sub(b.last_input_ms) >= 65 {
+                                b.last_input_ms = now_ms;
+                                out.push(OutboundActivity {
+                                    kind: ACTIVITY_BILLIARDS,
+                                    op: ACT_INPUT,
+                                    match_id: b.match_id,
+                                    data: encode_aim_input(false, b.aim_angle, b.aim_power),
+                                    reliable: false,
+                                });
+                            }
+                        }
+
+                        if b.phase == BilliardsPhase::Finished && !b.rematch_sent {
+                            let (zx, zy, zr) = rematch_zone(table, scale);
+                            let inside = ((cursor.0 as f32 - zx).hypot(cursor.1 as f32 - zy)) <= zr;
+                            if inside {
+                                b.rematch_dwell_ms = (b.rematch_dwell_ms + dt_s * 1000.0)
+                                    .min(DWELL_CONFIRM_MS as f32);
+                                if b.rematch_dwell_ms >= DWELL_CONFIRM_MS as f32 {
+                                    b.rematch_sent = true;
+                                    out.push(OutboundActivity {
+                                        kind: ACTIVITY_BILLIARDS,
+                                        op: ACT_JOIN,
+                                        match_id: b.match_id,
+                                        data: Vec::new(),
+                                        reliable: true,
+                                    });
+                                }
+                            } else {
+                                b.rematch_dwell_ms = (b.rematch_dwell_ms - dt_s * 2000.0).max(0.0);
                             }
                         }
                     }
@@ -1183,6 +1604,77 @@ impl ActivityManager {
                     rematch_zone,
                 })
             }
+            ActivityInternal::Billiards(b) => {
+                let table = table_rect(primary);
+                let mut balls = [(0.0f32, 0.0f32, false); crate::billiards::BALL_COUNT];
+                for (i, ball) in b.balls.iter().enumerate() {
+                    balls[i] = (ball.x, ball.y, ball.pocketed);
+                }
+                let turn_session = if b.turn == 1 {
+                    b.host_session
+                } else {
+                    b.guest_session
+                };
+                let is_my_turn = self_session == turn_session;
+                let banner = match b.phase {
+                    BilliardsPhase::Aiming => {
+                        if is_my_turn {
+                            "Ваш ход · держи курсор на месте или ЛКМ".to_string()
+                        } else {
+                            format!("Ход: {}", nick_of(turn_session))
+                        }
+                    }
+                    BilliardsPhase::Rolling => format!("Удар: {}", nick_of(turn_session)),
+                    BilliardsPhase::Finished => {
+                        let win_session = if b.winner == 1 {
+                            b.host_session
+                        } else {
+                            b.guest_session
+                        };
+                        format!("Победил {}!", nick_of(win_session))
+                    }
+                };
+                let aim = if b.phase == BilliardsPhase::Aiming && b.aim_power > 0.01 {
+                    let charge = if is_my_turn {
+                        (b.shot_dwell_ms / SHOT_DWELL_MS).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    Some((b.aim_angle, b.aim_power, charge))
+                } else {
+                    None
+                };
+                let is_player = self_session == b.host_session || self_session == b.guest_session;
+                let rematch_zone = if b.phase == BilliardsPhase::Finished && is_player {
+                    let (zx, zy, zr) = rematch_zone(table, scale);
+                    let progress = if b.rematch_sent {
+                        1.0
+                    } else {
+                        (b.rematch_dwell_ms / DWELL_CONFIRM_MS as f32).clamp(0.0, 1.0)
+                    };
+                    let label = if b.rematch_sent {
+                        "Ждём соперника".to_string()
+                    } else {
+                        "Реванш".to_string()
+                    };
+                    Some((zx, zy, zr, progress, label))
+                } else {
+                    None
+                };
+                Some(ActivityView::Billiards(BilliardsView {
+                    table,
+                    host_session: b.host_session,
+                    guest_session: b.guest_session,
+                    turn: b.turn,
+                    score_host: b.score_host,
+                    score_guest: b.score_guest,
+                    balls,
+                    phase: b.phase,
+                    aim,
+                    banner,
+                    rematch_zone,
+                }))
+            }
         }
     }
 }
@@ -1270,14 +1762,21 @@ mod tests {
         assert!(guest.is_active());
 
         // Hover outside zone: does not trigger join.
-        let out = guest.tick(1_500, (10, 10), primary, 1.0, 2);
+        let out = guest.tick(1_500, (10, 10), false, primary, 1.0, 2);
         assert!(out.is_empty());
 
         // Hover inside dwell circle for > 1000 ms across ticks -> emits ACT_JOIN.
         let (zx, zy, _) = lobby_join_zone(primary, 1.0);
         let mut join_msg = None;
         for step in 1..=25 {
-            let msgs = guest.tick(1_500 + step * 50, (zx as i32, zy as i32), primary, 1.0, 2);
+            let msgs = guest.tick(
+                1_500 + step * 50,
+                (zx as i32, zy as i32),
+                false,
+                primary,
+                1.0,
+                2,
+            );
             if let Some(m) = msgs.into_iter().find(|m| m.op == ACT_JOIN) {
                 join_msg = Some(m);
                 break;
@@ -1340,20 +1839,182 @@ mod tests {
         assert!(hit);
         assert!(pp.ball_vx > 0.7, "ball should reverse and accelerate");
 
-        // Force two goals past right edge -> host wins at target_score = 2.
+        // Force two goals past right edge -> host wins at target_score = 2
+        // (after the lag-compensation grace window expires).
         pp.ball_x = 1.05;
         pp.ball_vx = 0.8;
-        assert!(pp.step_ball_fixed(FIXED_STEP_S));
+        pp.step_ball_fixed(FIXED_STEP_S); // enters guest grace window
+        assert!(pp.guest_grace_ms > 0.0);
+        for _ in 0..30 {
+            if pp.step_ball_fixed(FIXED_STEP_S) {
+                break;
+            }
+        }
         assert_eq!(pp.score_host, 1);
         assert_eq!(pp.phase, MatchPhase::PointPause);
 
         pp.launch_serve();
         pp.ball_x = 1.05;
         pp.ball_vx = 0.8;
-        assert!(pp.step_ball_fixed(FIXED_STEP_S));
+        pp.step_ball_fixed(FIXED_STEP_S);
+        for _ in 0..30 {
+            if pp.step_ball_fixed(FIXED_STEP_S) {
+                break;
+            }
+        }
         assert_eq!(pp.score_host, 2);
         assert_eq!(pp.phase, MatchPhase::Finished);
         assert_eq!(pp.winner, 1);
+    }
+
+    #[test]
+    fn ping_pong_lag_comp_guest_hit_confirm_saves_ball_in_grace_window() {
+        let mut host = ActivityManager::new();
+        let prop = host.propose(ActivityKind::PingPong, 1, 100).unwrap();
+        let _ = host.on_remote(2, prop.kind, ACT_JOIN, prop.match_id, &[], 1, 1, 110);
+
+        // Simulate high-RTT miss on host: ball passes right edge while host
+        // still had stale guest paddle at y=0.1 -> host opens grace window.
+        if let ActivityInternal::PingPong(p) = &mut host.state {
+            p.launch_serve();
+            p.paddle_guest_y = 0.1;
+            p.ball_x = 1.03;
+            p.ball_y = 0.5;
+            p.ball_vx = 0.8;
+            p.ball_vy = 0.0;
+            p.step_ball_fixed(FIXED_STEP_S);
+            assert!(p.guest_grace_ms > 0.0, "host must open grace window");
+            assert_eq!(p.score_host, 0, "no immediate goal before grace expires");
+        }
+
+        // 80 ms later (within 180 ms grace), guest's hit confirmation arrives
+        // with paddle_y = 0.5 and hit_ball_y = 0.5 -> host accepts bounce!
+        let mut input = Vec::with_capacity(4);
+        input.extend_from_slice(&encode_u16_norm(0.5).to_le_bytes());
+        input.push(1); // hit_seq = 1
+        input.push(128); // hit_ball_y ~= 0.5
+        let reply = host
+            .on_remote(
+                2,
+                ACTIVITY_PING_PONG,
+                ACT_INPUT,
+                prop.match_id,
+                &input,
+                2,
+                1,
+                200,
+            )
+            .expect("host immediately broadcasts bounce state");
+        assert_eq!(reply.op, ACT_STATE);
+        let snap = PingPongSnapshot::decode(&reply.data).unwrap();
+        assert_eq!(snap.score_host, 0, "guest save prevented goal");
+        assert!(snap.ball_vx < 0.0, "ball reversed back toward host");
+
+        // Duplicate hit_seq must be ignored.
+        assert!(host
+            .on_remote(
+                2,
+                ACTIVITY_PING_PONG,
+                ACT_INPUT,
+                prop.match_id,
+                &input,
+                3,
+                1,
+                210
+            )
+            .is_none());
+
+        // Guest local bounce triggers while crossing paddle plane and ignores
+        // stale rightward host snapshots during cooldown; misses past paddle do not save.
+        let mut guest_pp = PingPongState::new(prop.match_id, 1, 2, 5, 100);
+        guest_pp.launch_serve();
+        guest_pp.paddle_guest_y = 0.5;
+        guest_pp.ball_x = PADDLE_GUEST_X - PADDLE_HALF_W - BALL_RADIUS_X + 0.002;
+        guest_pp.ball_y = 0.5;
+        guest_pp.ball_vx = 0.8;
+        let (hseq, _) = guest_pp
+            .check_guest_local_bounce(0.016)
+            .expect("guest registers local bounce");
+        assert_eq!(hseq, 1);
+        assert!(guest_pp.ball_vx < 0.0);
+        let mut stale_right = guest_pp.snapshot();
+        stale_right.ball_vx = 0.8;
+        guest_pp.apply_snapshot(stale_right, true);
+        assert!(
+            guest_pp.ball_vx < 0.0,
+            "stale rightward snap overwrote local bounce"
+        );
+
+        let mut missed = PingPongState::new(prop.match_id, 1, 2, 5, 100);
+        missed.launch_serve();
+        missed.paddle_guest_y = 0.5;
+        missed.ball_x = 1.01;
+        missed.ball_y = 0.5;
+        missed.ball_vx = 0.8;
+        assert!(missed.check_guest_local_bounce(0.016).is_none());
+    }
+
+    #[test]
+    fn billiards_lobby_join_and_guest_shot_flow() {
+        let primary = primary_1080p();
+        let mut host = ActivityManager::new();
+        let mut guest = ActivityManager::new();
+        let prop = host.propose(ActivityKind::Billiards, 1, 100).unwrap();
+        guest.on_remote(1, prop.kind, prop.op, prop.match_id, &prop.data, 1, 2, 110);
+        let init = host
+            .on_remote(2, prop.kind, ACT_JOIN, prop.match_id, &[], 2, 1, 120)
+            .expect("host sends initial billiards state");
+        assert_eq!(init.kind, ACTIVITY_BILLIARDS);
+        if let ActivityInternal::Billiards(b) = &mut host.state {
+            b.turn = 2;
+        }
+        let mut snap = BilliardsSnapshot::decode(&init.data).unwrap();
+        snap.turn = 2;
+        guest.on_remote(
+            1,
+            ACTIVITY_BILLIARDS,
+            ACT_STATE,
+            prop.match_id,
+            &snap.encode(),
+            3,
+            2,
+            130,
+        );
+        assert!(matches!(
+            guest.view(130, primary, 1.0, 2, &|s| format!("P{s}")),
+            Some(ActivityView::Billiards(_))
+        ));
+
+        // Even if a newer unreliable preview (seq=11) arrives BEFORE a reordered
+        // reliable shot retry (seq=10), the host still executes the guest's shot.
+        let preview = encode_aim_input(false, 0.25, 0.6);
+        let shot = encode_aim_input(true, 0.25, 0.8);
+        assert!(host
+            .on_remote(
+                2,
+                ACTIVITY_BILLIARDS,
+                ACT_INPUT,
+                prop.match_id,
+                &preview,
+                11,
+                1,
+                150
+            )
+            .is_none());
+        let state_after = host
+            .on_remote(
+                2,
+                ACTIVITY_BILLIARDS,
+                ACT_INPUT,
+                prop.match_id,
+                &shot,
+                10,
+                1,
+                160,
+            )
+            .expect("reliable shot retry must survive reordered preview");
+        let after_snap = BilliardsSnapshot::decode(&state_after.data).unwrap();
+        assert_eq!(after_snap.phase, BilliardsPhase::Rolling);
     }
 
     #[test]
@@ -1430,12 +2091,20 @@ mod tests {
         spec.tick(
             1_000 + REMOTE_STATE_TIMEOUT_MS - 100,
             (0, 0),
+            false,
             primary,
             1.0,
             3,
         );
         assert!(spec.is_active());
-        spec.tick(1_000 + REMOTE_STATE_TIMEOUT_MS, (0, 0), primary, 1.0, 3);
+        spec.tick(
+            1_000 + REMOTE_STATE_TIMEOUT_MS,
+            (0, 0),
+            false,
+            primary,
+            1.0,
+            3,
+        );
         assert!(!spec.is_active(), "silent remote match must time out");
     }
 
@@ -1680,7 +2349,14 @@ mod tests {
         // Host hovers rematch circle for > 1000 ms -> both ready -> resets to Countdown 0:0.
         let (rx, ry, _) = rematch_zone(court_rect(primary), 1.0);
         for step in 1..=25 {
-            let _ = host.tick(200 + step * 50, (rx as i32, ry as i32), primary, 1.0, 1);
+            let _ = host.tick(
+                200 + step * 50,
+                (rx as i32, ry as i32),
+                false,
+                primary,
+                1.0,
+                1,
+            );
         }
         match host.view(1_600, primary, 1.0, 1, &|s| format!("P{s}")) {
             Some(ActivityView::PingPong {

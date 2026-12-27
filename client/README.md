@@ -196,7 +196,10 @@ telemetry is compiled out of release builds.
 - `src/activity.rs` — pure room "Activities" ("Дела") framework (`Idle ->
   Lobby (dwell-to-join) -> Active -> Results/Rematch -> Cleanup`) and
   authoritative Ping-Pong mini-game (normalized 16:9 court, virtual rail
-  paddles without `ClipCursor`, host fixed-step physics, guest prediction).
+  paddles without `ClipCursor`, host fixed-step physics, guest hit-confirmation
+  lag compensation).
+- `src/billiards.rs` — pure Billiards (9-ball mini-pool) physics, turn/scratch
+  rules, hybrid click-free dwell + LMB shot, and 55 B wire snapshots.
 - `src/afk.rs` — pure AFK state machine: 60 s threshold on the idle ms,
   edge-only transitions (Slept/Woke), unit-tested boundaries.
 - `src/game.rs` — pure game / cursor-capture state machine (issue 012):

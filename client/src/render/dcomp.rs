@@ -2064,6 +2064,320 @@ impl OverlayRenderer for DCompRenderer {
                                 }
                             }
                         }
+                        crate::activity::ActivityView::Billiards(bv) => {
+                            let tl = bv.table.0 - ox;
+                            let tt = bv.table.1 - oy;
+                            let tr = bv.table.2 - ox;
+                            let tb = bv.table.3 - oy;
+                            let tw = (tr - tl).max(1.0);
+                            let th = (tb - tt).max(1.0);
+                            let mid_x = tl + tw * 0.5;
+                            let rail = (th * 0.04).clamp(10.0, 20.0);
+
+                            // Outer warm wood/slate rail frame.
+                            let outer = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                left: tl - rail,
+                                top: tt - rail,
+                                right: tr + rail,
+                                bottom: tb + rail,
+                            };
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 0.16,
+                                g: 0.11,
+                                b: 0.08,
+                                a: 0.88,
+                            });
+                            rt.FillRectangle(&outer, &brush_ref);
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 0.78,
+                                g: 0.62,
+                                b: 0.36,
+                                a: 0.55,
+                            });
+                            rt.DrawRectangle(&outer, &brush_ref, 1.5, None);
+
+                            // Translucent emerald felt surface.
+                            let felt = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                left: tl,
+                                top: tt,
+                                right: tr,
+                                bottom: tb,
+                            };
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 0.04,
+                                g: 0.24,
+                                b: 0.16,
+                                a: 0.74,
+                            });
+                            rt.FillRectangle(&felt, &brush_ref);
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 0.25,
+                                g: 0.72,
+                                b: 0.48,
+                                a: 0.42,
+                            });
+                            rt.DrawRectangle(&felt, &brush_ref, 1.5, None);
+
+                            // Baulk line (subtle vertical guide at cue spot).
+                            let baulk_x = tl + (0.45 / crate::billiards::TABLE_ASPECT) * tw;
+                            brush.SetColor(&D2D1_COLOR_F {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 1.0,
+                                a: 0.12,
+                            });
+                            rt.DrawLine(
+                                Vector2 {
+                                    x: baulk_x,
+                                    y: tt + 4.0,
+                                },
+                                Vector2 {
+                                    x: baulk_x,
+                                    y: tb - 4.0,
+                                },
+                                &brush_ref,
+                                1.0,
+                                None,
+                            );
+
+                            // 6 pockets.
+                            let pr = (crate::billiards::POCKET_RADIUS * th).max(10.0);
+                            for &(px, py) in &crate::billiards::POCKETS {
+                                let sx = tl + (px / crate::billiards::TABLE_ASPECT) * tw;
+                                let sy = tt + py * th;
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 0.02,
+                                    g: 0.02,
+                                    b: 0.03,
+                                    a: 0.94,
+                                });
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { x: sx, y: sy },
+                                        radiusX: pr,
+                                        radiusY: pr,
+                                    },
+                                    &brush_ref,
+                                );
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 0.65,
+                                    g: 0.55,
+                                    b: 0.36,
+                                    a: 0.45,
+                                });
+                                rt.DrawEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { x: sx, y: sy },
+                                        radiusX: pr,
+                                        radiusY: pr,
+                                    },
+                                    &brush_ref,
+                                    1.2,
+                                    None,
+                                );
+                            }
+
+                            // Scoreboard + turn banner above table.
+                            let score_str = format!(
+                                "{}  {} : {}  {}   ·   {}",
+                                act.host_nick,
+                                bv.score_host,
+                                bv.score_guest,
+                                act.guest_nick,
+                                bv.banner
+                            );
+                            if let Some(sb) = self.text_pixels(&score_str, (0.96, 0.98, 1.0)) {
+                                let pad_x = 14.0f32;
+                                let pad_y = 6.0f32;
+                                let bw = sb.width as f32 + pad_x * 2.0;
+                                let bh = sb.height as f32 + pad_y * 2.0;
+                                let bx = mid_x - bw * 0.5;
+                                let by = (tt - rail - bh - 10.0).max(8.0);
+                                let srect =
+                                    windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                        left: bx,
+                                        top: by,
+                                        right: bx + bw,
+                                        bottom: by + bh,
+                                    };
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 0.05,
+                                    g: 0.06,
+                                    b: 0.11,
+                                    a: 0.84,
+                                });
+                                rt.FillRectangle(&srect, &brush_ref);
+                                let turn_col = if bv.turn == 1 {
+                                    act.host_color
+                                } else {
+                                    act.guest_color
+                                };
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: turn_col.0,
+                                    g: turn_col.1,
+                                    b: turn_col.2,
+                                    a: 0.65,
+                                });
+                                rt.DrawRectangle(&srect, &brush_ref, 1.2, None);
+                                draw_text_pixels(&rt, &sb, bx + pad_x, by + pad_y)?;
+                            }
+
+                            // Aim line + cue stick + dwell charge ring.
+                            let br = (crate::billiards::BALL_RADIUS * th).max(6.0);
+                            if let Some((angle, power, charge)) = bv.aim {
+                                let (cbx_t, cby_t, cue_pocketed) = bv.balls[0];
+                                if !cue_pocketed {
+                                    let cbx = tl + (cbx_t / crate::billiards::TABLE_ASPECT) * tw;
+                                    let cby = tt + cby_t * th;
+                                    let dir_x = angle.cos();
+                                    let dir_y = angle.sin();
+                                    let aim_len = (0.25 + power * 0.65) * th;
+                                    // Dashed forward aim guide.
+                                    brush.SetColor(&D2D1_COLOR_F {
+                                        r: 1.0,
+                                        g: 1.0,
+                                        b: 1.0,
+                                        a: 0.55,
+                                    });
+                                    let steps = 8;
+                                    for s in 0..steps {
+                                        let t0 = br * 1.3 + (s as f32 / steps as f32) * aim_len;
+                                        let t1 = t0 + (aim_len / steps as f32) * 0.55;
+                                        rt.DrawLine(
+                                            Vector2 {
+                                                x: cbx + dir_x * t0,
+                                                y: cby + dir_y * t0,
+                                            },
+                                            Vector2 {
+                                                x: cbx + dir_x * t1,
+                                                y: cby + dir_y * t1,
+                                            },
+                                            &brush_ref,
+                                            1.6,
+                                            None,
+                                        );
+                                    }
+                                    // Cue stick pulled back behind cue ball.
+                                    let pullback = br * 1.4 + power * 42.0;
+                                    let cue_len = 135.0f32;
+                                    let tip_x = cbx - dir_x * pullback;
+                                    let tip_y = cby - dir_y * pullback;
+                                    let butt_x = tip_x - dir_x * cue_len;
+                                    let butt_y = tip_y - dir_y * cue_len;
+                                    brush.SetColor(&D2D1_COLOR_F {
+                                        r: 0.88,
+                                        g: 0.72,
+                                        b: 0.48,
+                                        a: 0.94,
+                                    });
+                                    rt.DrawLine(
+                                        Vector2 { x: tip_x, y: tip_y },
+                                        Vector2 {
+                                            x: butt_x,
+                                            y: butt_y,
+                                        },
+                                        &brush_ref,
+                                        4.2,
+                                        None,
+                                    );
+                                    // Dwell shot charge ring around cue ball.
+                                    if charge > 0.01 {
+                                        draw_dwell_circle(
+                                            &rt,
+                                            &brush,
+                                            &brush_ref,
+                                            cbx,
+                                            cby,
+                                            br * 1.8,
+                                            charge,
+                                            (0.98, 0.85, 0.35),
+                                        );
+                                    }
+                                }
+                            }
+
+                            // 10 balls (0 = white cue ball, 1..9 = colorful object balls).
+                            for (idx, &(bx_t, by_t, pocketed)) in bv.balls.iter().enumerate() {
+                                if pocketed {
+                                    continue;
+                                }
+                                let sx = tl + (bx_t / crate::billiards::TABLE_ASPECT) * tw;
+                                let sy = tt + by_t * th;
+                                // Subtle contact shadow.
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 0.0,
+                                    g: 0.0,
+                                    b: 0.0,
+                                    a: 0.35,
+                                });
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 {
+                                            x: sx + 2.0,
+                                            y: sy + 2.5,
+                                        },
+                                        radiusX: br,
+                                        radiusY: br,
+                                    },
+                                    &brush_ref,
+                                );
+                                let col = crate::billiards::ball_color(idx);
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: col.0,
+                                    g: col.1,
+                                    b: col.2,
+                                    a: 0.98,
+                                });
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { x: sx, y: sy },
+                                        radiusX: br,
+                                        radiusY: br,
+                                    },
+                                    &brush_ref,
+                                );
+                                // Specular highlight dot.
+                                brush.SetColor(&D2D1_COLOR_F {
+                                    r: 1.0,
+                                    g: 1.0,
+                                    b: 1.0,
+                                    a: 0.55,
+                                });
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 {
+                                            x: sx - br * 0.3,
+                                            y: sy - br * 0.3,
+                                        },
+                                        radiusX: br * 0.28,
+                                        radiusY: br * 0.28,
+                                    },
+                                    &brush_ref,
+                                );
+                            }
+
+                            // Post-match rematch dwell circle.
+                            if let Some((zx, zy, zr, progress, label)) = &bv.rematch_zone {
+                                draw_dwell_circle(
+                                    &rt,
+                                    &brush,
+                                    &brush_ref,
+                                    zx - ox,
+                                    zy - oy,
+                                    *zr,
+                                    *progress,
+                                    (0.55, 0.96, 0.72),
+                                );
+                                if let Some(lbl) = self.text_pixels(label, (0.96, 0.98, 1.0)) {
+                                    draw_text_pixels(
+                                        &rt,
+                                        &lbl,
+                                        zx - ox - lbl.width as f32 * 0.5,
+                                        zy - oy - lbl.height as f32 * 0.5,
+                                    )?;
+                                }
+                            }
+                        }
                     }
                 }
             }

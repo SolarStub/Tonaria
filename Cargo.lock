@@ -1122,7 +1122,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tonaria-client"
-version = "0.1.1-beta.4"
+version = "0.1.1-beta.5"
 dependencies = [
  "getrandom",
  "sha2",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "tonaria-protocol"
-version = "0.1.1-beta.4"
+version = "0.1.1-beta.5"
 dependencies = [
  "chacha20poly1305",
  "sha2",
@@ -1143,7 +1143,7 @@ dependencies = [
 
 [[package]]
 name = "tonaria-server"
-version = "0.1.1-beta.4"
+version = "0.1.1-beta.5"
 dependencies = [
  "tokio",
  "tonaria-protocol",
@@ -1151,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "tonaria-tools"
-version = "0.1.1-beta.4"
+version = "0.1.1-beta.5"
 dependencies = [
  "tonaria-protocol",
 ]

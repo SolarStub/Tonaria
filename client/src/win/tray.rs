@@ -24,6 +24,7 @@ pub const MENU_STATUS: &str = "tonaria-status";
 pub const MENU_COPY_INVITE: &str = "tonaria-copy-invite";
 pub const MENU_ROOM_DIALOG: &str = "tonaria-room-dialog";
 pub const MENU_PING_PONG: &str = "tonaria-ping-pong";
+pub const MENU_BILLIARDS: &str = "tonaria-billiards";
 pub const MENU_CAPTURE: &str = "tonaria-capture";
 pub const MENU_NET_STATS: &str = "tonaria-net-stats";
 pub const MENU_RELAY_ONLY: &str = "tonaria-relay-only";
@@ -41,6 +42,7 @@ pub static RELAY_ONLY_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static COPY_INVITE_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static DIALOG_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static PING_PONG_DIRTY: AtomicBool = AtomicBool::new(false);
+pub static BILLIARDS_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static BETA_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static CHECK_UPDATE_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static QUIT_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -190,6 +192,7 @@ pub fn create(initial_status: &str, beta_enabled: bool, relay_only: bool) -> Tra
                     MENU_COPY_INVITE => COPY_INVITE_DIRTY.store(true, Ordering::Relaxed),
                     MENU_ROOM_DIALOG => DIALOG_DIRTY.store(true, Ordering::Relaxed),
                     MENU_PING_PONG => PING_PONG_DIRTY.store(true, Ordering::Relaxed),
+                    MENU_BILLIARDS => BILLIARDS_DIRTY.store(true, Ordering::Relaxed),
                     MENU_BETA => BETA_DIRTY.store(true, Ordering::Relaxed),
                     MENU_CHECK_UPDATE => CHECK_UPDATE_DIRTY.store(true, Ordering::Relaxed),
                     _ => {}
@@ -218,6 +221,8 @@ pub fn create(initial_status: &str, beta_enabled: bool, relay_only: bool) -> Tra
             let _ = menu.append(&PredefinedMenuItem::separator());
             let activity_item = MenuItem::with_id(MENU_PING_PONG, "Дело: Пинг-понг", true, None);
             let _ = menu.append(&activity_item);
+            let billiards_item = MenuItem::with_id(MENU_BILLIARDS, "Дело: Бильярд", true, None);
+            let _ = menu.append(&billiards_item);
 
             let _ = menu.append(&PredefinedMenuItem::separator());
             let capture_item =
@@ -289,6 +294,7 @@ pub fn create(initial_status: &str, beta_enabled: bool, relay_only: bool) -> Tra
                         } else {
                             "Дело: Пинг-понг"
                         });
+                        billiards_item.set_enabled(!active);
                     },
                 ) {
                     break;

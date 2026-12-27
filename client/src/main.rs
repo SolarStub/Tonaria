@@ -12,6 +12,7 @@
 mod activity;
 mod afk;
 mod app;
+mod billiards;
 mod color;
 mod config;
 mod error;
