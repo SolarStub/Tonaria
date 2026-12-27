@@ -41,6 +41,7 @@ transport layer (stage 2); the codec itself is plaintext. Contract: see
 | 0x0E | P2P_CANDIDATE | addr_type u8 (4 = IPv4 / 6 = IPv6), ip (4 or 16 B), port u16 LE (optional LAN candidate, AEAD-sealed) | unreliable single send (sent on JOINED / PEER_JOIN when P2P enabled) |
 | 0x0F | PING | target_session u16 LE (0 = any), ping_id u32 LE, direct u8 (1 = P2P, 0 = relay; 7 B payload LE, AEAD-sealed) | unreliable single send (hole-punch / keepalive / RTT probe) |
 | 0x14 | PONG | target_session u16 LE, ping_id u32 LE, direct u8 (1 = P2P, 0 = relay; 7 B payload LE, AEAD-sealed) | unreliable single send (echo reply to PING) |
+| 0x15 | ACTIVITY | kind u8 (1 ping-pong / 2 billiards), op u8 (1 propose / 2 join / 3 cancel / 4 state / 5 input), match_id u16 LE, data_len u8 (0..=64), data[data_len] (AEAD-sealed) | propose/join/cancel: reliable duplicate; state/input: unreliable single send |
 
 ### Server -> client
 
@@ -51,7 +52,7 @@ transport layer (stage 2); the codec itself is plaintext. Contract: see
 | 0x11 | PEER_JOIN | session u16, nick_len u8, nick |
 | 0x12 | PEER_LEAVE | session u16 |
 | 0x13 | REFUSED | reason u8 (1 bad room / 2 version / 3 nick taken / 4 room full, cap 16) |
-| relay | POS/AFK/WAVE/STROKE_*/KNOCK/TOY_EVENT/LAYOUT/P2P_CANDIDATE/PING/PONG | relayed unchanged; sender session_id preserved (client maps session -> nick) |
+| relay | POS/AFK/WAVE/STROKE_*/KNOCK/TOY_EVENT/LAYOUT/P2P_CANDIDATE/PING/PONG/ACTIVITY | relayed unchanged; sender session_id preserved (client maps session -> nick) |
 
 ## Reliability
 

@@ -94,6 +94,7 @@ pub fn is_sealed(msg_type: u8) -> bool {
             | msg_type::P2P_CANDIDATE
             | msg_type::PING
             | msg_type::PONG
+            | msg_type::ACTIVITY
     )
 }
 
@@ -374,6 +375,10 @@ mod tests {
             msg_type::KNOCK,
             msg_type::TOY_EVENT,
             msg_type::LAYOUT,
+            msg_type::P2P_CANDIDATE,
+            msg_type::PING,
+            msg_type::PONG,
+            msg_type::ACTIVITY,
         ] {
             assert!(is_sealed(tag), "{tag:#04X} must be sealed");
         }

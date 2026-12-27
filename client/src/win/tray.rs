@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const MENU_STATUS: &str = "tonaria-status";
 pub const MENU_COPY_INVITE: &str = "tonaria-copy-invite";
 pub const MENU_ROOM_DIALOG: &str = "tonaria-room-dialog";
+pub const MENU_PING_PONG: &str = "tonaria-ping-pong";
 pub const MENU_CAPTURE: &str = "tonaria-capture";
 pub const MENU_NET_STATS: &str = "tonaria-net-stats";
 pub const MENU_RELAY_ONLY: &str = "tonaria-relay-only";
@@ -39,6 +40,7 @@ pub static NET_STATS_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static RELAY_ONLY_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static COPY_INVITE_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static DIALOG_DIRTY: AtomicBool = AtomicBool::new(false);
+pub static PING_PONG_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static BETA_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static CHECK_UPDATE_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static QUIT_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -50,6 +52,7 @@ enum TrayCommand {
     SetNetStatsChecked(bool),
     SetRelayOnlyChecked(bool),
     SetBetaChecked(bool),
+    SetActivityActive(bool),
     Shutdown,
 }
 
@@ -123,6 +126,11 @@ pub fn set_beta_checked(checked: bool) {
     dispatch(TrayCommand::SetBetaChecked(checked));
 }
 
+/// Update the room activity menu item label ("Дело: Пинг-понг" <-> "Отменить дело").
+pub fn set_activity_active(active: bool) {
+    dispatch(TrayCommand::SetActivityActive(active));
+}
+
 /// Apply all queued commands; returns `true` if `Shutdown` was received.
 fn drain_commands(
     rx: &mpsc::Receiver<TrayCommand>,
@@ -131,6 +139,7 @@ fn drain_commands(
     mut on_net_stats: impl FnMut(bool),
     mut on_relay_only: impl FnMut(bool),
     mut on_beta: impl FnMut(bool),
+    mut on_activity: impl FnMut(bool),
 ) -> bool {
     let mut shutdown = false;
     while let Ok(cmd) = rx.try_recv() {
@@ -140,6 +149,7 @@ fn drain_commands(
             TrayCommand::SetNetStatsChecked(checked) => on_net_stats(checked),
             TrayCommand::SetRelayOnlyChecked(checked) => on_relay_only(checked),
             TrayCommand::SetBetaChecked(checked) => on_beta(checked),
+            TrayCommand::SetActivityActive(active) => on_activity(active),
             TrayCommand::Shutdown => shutdown = true,
         }
     }
@@ -179,6 +189,7 @@ pub fn create(initial_status: &str, beta_enabled: bool, relay_only: bool) -> Tra
                     MENU_RELAY_ONLY => RELAY_ONLY_DIRTY.store(true, Ordering::Relaxed),
                     MENU_COPY_INVITE => COPY_INVITE_DIRTY.store(true, Ordering::Relaxed),
                     MENU_ROOM_DIALOG => DIALOG_DIRTY.store(true, Ordering::Relaxed),
+                    MENU_PING_PONG => PING_PONG_DIRTY.store(true, Ordering::Relaxed),
                     MENU_BETA => BETA_DIRTY.store(true, Ordering::Relaxed),
                     MENU_CHECK_UPDATE => CHECK_UPDATE_DIRTY.store(true, Ordering::Relaxed),
                     _ => {}
@@ -203,6 +214,10 @@ pub fn create(initial_status: &str, beta_enabled: bool, relay_only: bool) -> Tra
                 true,
                 None,
             ));
+
+            let _ = menu.append(&PredefinedMenuItem::separator());
+            let activity_item = MenuItem::with_id(MENU_PING_PONG, "Дело: Пинг-понг", true, None);
+            let _ = menu.append(&activity_item);
 
             let _ = menu.append(&PredefinedMenuItem::separator());
             let capture_item =
@@ -268,6 +283,13 @@ pub fn create(initial_status: &str, beta_enabled: bool, relay_only: bool) -> Tra
                     |c| net_stats_item.set_checked(c),
                     |c| relay_only_item.set_checked(c),
                     |c| beta_item.set_checked(c),
+                    |active| {
+                        activity_item.set_text(if active {
+                            "Отменить дело"
+                        } else {
+                            "Дело: Пинг-понг"
+                        });
+                    },
                 ) {
                     break;
                 }
@@ -348,6 +370,7 @@ mod tests {
         let mut net_stats = false;
         let mut relay_only = false;
         let mut beta = false;
+        let mut activity = false;
         let shutdown = drain_commands(
             &rx,
             |s| status = s.into(),
@@ -355,6 +378,7 @@ mod tests {
             |n| net_stats = n,
             |r| relay_only = r,
             |b| beta = b,
+            |a| activity = a,
         );
         assert!(!shutdown);
         assert_eq!(status, "Комната ABC123");
@@ -362,7 +386,9 @@ mod tests {
         assert!(net_stats);
         assert!(relay_only);
         assert!(beta);
+        assert!(!activity);
 
+        tx.send(TrayCommand::SetActivityActive(true)).unwrap();
         tx.send(TrayCommand::SetStatus("Отключено".into())).unwrap();
         tx.send(TrayCommand::Shutdown).unwrap();
         let shutdown = drain_commands(
@@ -372,8 +398,10 @@ mod tests {
             |n| net_stats = n,
             |r| relay_only = r,
             |b| beta = b,
+            |a| activity = a,
         );
         assert!(shutdown);
+        assert!(activity);
         assert_eq!(status, "Отключено");
     }
 }

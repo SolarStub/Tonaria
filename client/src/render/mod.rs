@@ -205,6 +205,18 @@ pub struct SceneToast {
     pub accent: (f32, f32, f32),
 }
 
+/// Active room activity overlay (lobby invite / Ping-Pong court, todos 007 + 008).
+#[derive(Debug, Clone)]
+pub struct SceneActivity {
+    /// Target monitor origin (primary monitor top-left in virtual pixels).
+    pub origin: (i32, i32),
+    pub view: crate::activity::ActivityView,
+    pub host_color: (f32, f32, f32),
+    pub guest_color: (f32, f32, f32),
+    pub host_nick: String,
+    pub guest_nick: String,
+}
+
 /// Everything the overlays draw for one frame.
 #[derive(Debug, Clone, Default)]
 pub struct Scene {
@@ -224,6 +236,8 @@ pub struct Scene {
     pub net_stats_hud: Option<SceneNetStatsHud>,
     /// Bottom-right update notification toast (with optional download progress bar).
     pub toast: Option<SceneToast>,
+    /// Active room activity overlay (lobby dwell-circle / Ping-Pong match).
+    pub activity: Option<SceneActivity>,
     /// Off-screen peer indicators (production peers + dev sandbox).
     pub indicators: Vec<SceneIndicator>,
     /// Membrane rupture ripples (peer viewport exit/enter + dev sandbox).

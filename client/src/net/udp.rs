@@ -252,6 +252,17 @@ impl NetThread {
         });
     }
 
+    /// Queue a room activity frame (`reliable`: duplicate re-send ~300 ms later).
+    pub fn send_activity(&self, kind: u8, op: u8, match_id: u16, data: Vec<u8>, reliable: bool) {
+        let _ = self.tx.send(NetCommand::Activity {
+            kind,
+            op,
+            match_id,
+            data,
+            reliable,
+        });
+    }
+
     /// Queue a sleep/resume resync: the transport re-sends the original
     /// HELLO (PROTOCOL.md "Reliability": re-HELLO replaces the member and
     /// reissues the session).
@@ -576,6 +587,37 @@ fn run(mut ctx: RunContext) {
                             {
                                 transport_dead = true;
                                 break;
+                            }
+                        }
+                    }
+                    NetCommand::Activity {
+                        kind,
+                        op,
+                        match_id,
+                        data,
+                        reliable,
+                    } => {
+                        let Some(session) = session else {
+                            continue; // not joined yet: nothing to stamp
+                        };
+                        let frame = Frame::Activity {
+                            kind,
+                            op,
+                            match_id,
+                            data,
+                        };
+                        if let Ok(raw) = ctx.sealer.seal(&frame, session, now as u16) {
+                            if send_member_bytes(&ctx.socket, ctx.relay_addr, &ctx.p2p, &raw)
+                                .is_err()
+                            {
+                                transport_dead = true;
+                                break;
+                            }
+                            if reliable {
+                                ctx.pending_dup.push_back((
+                                    Instant::now() + Duration::from_millis(RELIABLE_DUP_MS),
+                                    raw,
+                                ));
                             }
                         }
                     }
@@ -1004,6 +1046,19 @@ fn to_event(header: Header, frame: Frame) -> Option<NetEvent> {
             rel_y,
             vx,
             vy,
+            seq: header.seq,
+        }),
+        Frame::Activity {
+            kind,
+            op,
+            match_id,
+            data,
+        } => Some(NetEvent::PeerActivity {
+            session: header.session_id,
+            kind,
+            op,
+            match_id,
+            data,
             seq: header.seq,
         }),
         Frame::Refused { reason } => Some(NetEvent::Refused { reason }),

@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use crate::activity::{ActivityKind, ActivityManager, ActivityView};
 use crate::afk::{AfkMachine, AfkTransition, AFK_THRESHOLD_MS};
 use crate::color::session_color;
 use crate::config::{self, AppConfig, UpdateChannel};
@@ -33,8 +34,8 @@ use crate::netstats::NetStatsTracker;
 use crate::offscreen;
 use crate::render::dcomp::{GpuContext, CULL_MARGIN};
 use crate::render::{
-    Scene, SceneBall, SceneCursor, SceneDroplet, SceneFlash, SceneIndicator, SceneNetStatsHud,
-    SceneRipple, SceneSegment, SceneSpark, SceneToast,
+    Scene, SceneActivity, SceneBall, SceneCursor, SceneDroplet, SceneFlash, SceneIndicator,
+    SceneNetStatsHud, SceneRipple, SceneSegment, SceneSpark, SceneToast,
 };
 use crate::sparks;
 use crate::toy::Ball;
@@ -43,8 +44,8 @@ use crate::win::monitors::{enumerate, MonitorRect};
 use crate::win::overlay::OverlayWindow;
 use tonaria_protocol::normalize::{fixed_to_rel, fixed_to_vel, rel_to_fixed, vel_to_fixed};
 use tonaria_protocol::types::{
-    AFK_ASLEEP, AFK_AWAKE, FLAG_GAME_CAPTURED, FLAG_IN_GAME, TOY_BALL, TOY_IMPULSE_SCALE,
-    TOY_KIND_PUSH, TOY_KIND_STATE,
+    ACT_CANCEL, ACT_JOIN, ACT_PROPOSE, AFK_ASLEEP, AFK_AWAKE, FLAG_GAME_CAPTURED, FLAG_IN_GAME,
+    TOY_BALL, TOY_IMPULSE_SCALE, TOY_KIND_PUSH, TOY_KIND_STATE,
 };
 use tonaria_protocol::SpatialRect;
 
@@ -997,6 +998,10 @@ pub struct App {
     net_stats_cached_lines: Vec<(String, (f32, f32, f32))>,
     /// Last rendered bottom-right updater toast (drives change + clear frames).
     last_toast: Option<SceneToast>,
+    /// Room "Activities" ("Дела") state machine + Ping-Pong match (todos 007 + 008).
+    activity: ActivityManager,
+    /// Tracks activity visibility transitions for tray label sync & ghost-clear.
+    activity_was_active: bool,
     #[cfg(feature = "dev")]
     fake: Option<FakePeerSim>,
     /// Dev sandbox (`--sandbox`): the virtual 4:3 neighbor debug stand.
@@ -1188,6 +1193,8 @@ impl App {
             net_stats_last_refresh_ms: 0,
             net_stats_cached_lines: Vec::new(),
             last_toast: None,
+            activity: ActivityManager::new(),
+            activity_was_active: false,
             #[cfg(feature = "dev")]
             fake,
             #[cfg(feature = "dev")]
@@ -1239,9 +1246,21 @@ impl App {
         crate::win::tray::set_status_text(&self.status_label());
     }
 
+    /// Clear any active room activity and schedule a ghost-clear frame.
+    fn clear_activity(&mut self) {
+        self.activity.clear();
+        if self.activity_was_active {
+            self.activity_was_active = false;
+            crate::win::tray::set_activity_active(false);
+            self.overlay_had_content.fill(true);
+            self.slots_dirty = true;
+        }
+    }
+
     /// Switch to a new `AppConfig` (from the compact room/nick dialog) and
     /// reconnect live without restarting the process.
     fn reconnect_with(&mut self, cfg: AppConfig) {
+        self.clear_activity();
         self.config = cfg;
         self.net = None;
         self.self_session = None;
@@ -1498,6 +1517,21 @@ impl App {
         }
         if crate::win::tray::CHECK_UPDATE_DIRTY.swap(false, Ordering::Relaxed) {
             crate::updater::spawn_check(self.config.channel, true);
+        }
+        if crate::win::tray::PING_PONG_DIRTY.swap(false, Ordering::Relaxed) {
+            let now_btn = monotonic_ms();
+            let outbound = if self.activity.is_active() {
+                self.activity.cancel(now_btn)
+            } else if let Some(self_session) = self.self_session {
+                self.activity
+                    .propose(ActivityKind::PingPong, self_session, now_btn)
+            } else {
+                None
+            };
+            if let (Some(net), Some(msg)) = (&self.net, outbound) {
+                net.send_activity(msg.kind, msg.op, msg.match_id, msg.data, msg.reliable);
+            }
+            self.slots_dirty = true;
         }
         if crate::win::tray::NET_STATS_DIRTY.swap(false, Ordering::Relaxed) {
             self.net_stats_visible = !self.net_stats_visible;
@@ -2385,6 +2419,71 @@ impl App {
             moved = true;
         }
         scene.toast = current_toast;
+        // Room "Activities" ("Дела") tick + rendering (todos 007 + 008).
+        if let Some(primary) = primary_rect(&self.monitors) {
+            let primary_scale = self
+                .monitors
+                .iter()
+                .find(|m| m.primary)
+                .or_else(|| self.monitors.first())
+                .map(|m| m.scale)
+                .unwrap_or(1.0);
+            let self_sess = self.self_session.unwrap_or(0);
+            let outbound =
+                self.activity
+                    .tick(now, (sample.x, sample.y), primary, primary_scale, self_sess);
+            if let Some(net) = &self.net {
+                for msg in outbound {
+                    net.send_activity(msg.kind, msg.op, msg.match_id, msg.data, msg.reliable);
+                }
+            }
+            let is_active = self.activity.is_active();
+            if is_active != self.activity_was_active {
+                self.activity_was_active = is_active;
+                crate::win::tray::set_activity_active(is_active);
+                self.overlay_had_content.fill(true);
+                moved = true;
+            }
+            if is_active {
+                moved = true;
+                let self_nick = self.config.nick.clone();
+                let nick_lookup = |s: u16| -> String {
+                    if Some(s) == self.self_session {
+                        if self_nick.is_empty() {
+                            "Вы".to_string()
+                        } else {
+                            self_nick.clone()
+                        }
+                    } else {
+                        self.roster
+                            .nick(s)
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| format!("#{s}"))
+                    }
+                };
+                if let Some(view) =
+                    self.activity
+                        .view(now, primary, primary_scale, self_sess, &nick_lookup)
+                {
+                    let (host_s, guest_s) = match &view {
+                        ActivityView::PingPong {
+                            host_session,
+                            guest_session,
+                            ..
+                        } => (*host_session, *guest_session),
+                        ActivityView::Lobby { .. } => (self_sess, 0),
+                    };
+                    scene.activity = Some(SceneActivity {
+                        origin: (primary.left, primary.top),
+                        view,
+                        host_color: session_color(host_s),
+                        guest_color: session_color(guest_s),
+                        host_nick: nick_lookup(host_s),
+                        guest_nick: nick_lookup(guest_s),
+                    });
+                }
+            }
+        }
         // Slot churn (PeerLeave or stale removal): one frame so the
         // removed cursor's last pixels get cleared.
         if self.slots_dirty {
@@ -2410,6 +2509,7 @@ impl App {
     /// the NAT path is re-established
     /// and the session reissued.
     fn handle_resume(&mut self) {
+        self.clear_activity();
         reset_receiver_state(
             &mut self.dedup,
             &mut self.motions,
@@ -2543,6 +2643,7 @@ impl App {
                     // (peers re-announce via their next transition, and our
                     // re-send below).
                     self.asleep.clear();
+                    self.clear_activity();
                     // Stage 5.1: ball returns to spawn (peers' balls
                     // re-simulate from relayed events); wave + sparks drop.
                     // The ball teleports: force one full frame so its old
@@ -2597,6 +2698,7 @@ impl App {
                     self.peer_game_flags.remove(&session);
                     self.peer_park_pos.remove(&session);
                     self.net_stats.remove_peer(session);
+                    self.activity.on_peer_leave(session);
                     if self.ball_remote_seq.is_some_and(|(s, _)| s == session) {
                         self.ball_remote_seq = None;
                     }
@@ -2633,6 +2735,7 @@ impl App {
                     self.peer_game_flags.remove(&session);
                     self.peer_park_pos.remove(&session);
                     self.net_stats.remove_peer(session);
+                    self.activity.on_peer_leave(session);
                     if self.ball_remote_seq.is_some_and(|(s, _)| s == session) {
                         self.ball_remote_seq = None;
                     }
@@ -2817,9 +2920,39 @@ impl App {
                 } => {
                     self.net_stats.on_link(session, direct, rtt_ms, loss_pct);
                 }
+                NetEvent::PeerActivity {
+                    session,
+                    kind,
+                    op,
+                    match_id,
+                    data,
+                    seq,
+                } => {
+                    let is_reliable = matches!(op, ACT_PROPOSE | ACT_JOIN | ACT_CANCEL);
+                    if is_reliable && !self.dedup.check_and_insert(session, seq) {
+                        continue;
+                    }
+                    let self_sess = self.self_session.unwrap_or(0);
+                    if let Some(reply) = self
+                        .activity
+                        .on_remote(session, kind, op, match_id, &data, seq, self_sess, now_ms)
+                    {
+                        if let Some(net) = &self.net {
+                            net.send_activity(
+                                reply.kind,
+                                reply.op,
+                                reply.match_id,
+                                reply.data,
+                                reply.reliable,
+                            );
+                        }
+                    }
+                    self.slots_dirty = true;
+                }
                 NetEvent::Refused { reason } => {
                     eprintln!("Tonaria: room join refused (reason {reason})");
                     self.self_session = None;
+                    self.clear_activity();
                     self.sync_tray_status();
                 }
             }
@@ -3717,7 +3850,11 @@ impl App {
                 || scene
                     .toast
                     .as_ref()
-                    .is_some_and(|t| t.origin == (monitor.left, monitor.top));
+                    .is_some_and(|t| t.origin == (monitor.left, monitor.top))
+                || scene
+                    .activity
+                    .as_ref()
+                    .is_some_and(|a| a.origin == (monitor.left, monitor.top));
             // Dev sandbox: the frame, bot, or projection marker touching this
             // monitor keeps it rendering (the projection line can span both
             // monitors: each overlay draws its clipped portion).

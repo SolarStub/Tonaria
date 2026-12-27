@@ -21,6 +21,9 @@ pub const MAX_ROOM_PEERS: usize = 16;
 /// Maximum monitor rects per LAYOUT frame (caps UDP payload at 65 bytes).
 pub const MAX_LAYOUT_MONITORS: usize = 8;
 
+/// Maximum opaque payload bytes inside an ACTIVITY frame (keeps UDP datagrams small).
+pub const MAX_ACTIVITY_DATA_LEN: usize = 64;
+
 /// Message type tags (MASTER_PLAN section 3).
 pub mod msg_type {
     /// Client -> server: join room.
@@ -63,6 +66,8 @@ pub mod msg_type {
     pub const REFUSED: u8 = 0x13;
     /// Peer -> client (direct or relayed): authenticated RTT + hole-punch reply.
     pub const PONG: u8 = 0x14;
+    /// Client -> server -> client: room activity lifecycle & state (AEAD-sealed).
+    pub const ACTIVITY: u8 = 0x15;
 }
 
 /// POS `buttons` bitmask.
@@ -87,6 +92,17 @@ pub const TOY_KIND_STATE: u8 = 3;
 
 /// TOY_EVENT `toy` ids.
 pub const TOY_BALL: u8 = 0;
+
+/// ACTIVITY `kind` ids (shared room mini-games).
+pub const ACTIVITY_PING_PONG: u8 = 1;
+pub const ACTIVITY_BILLIARDS: u8 = 2;
+
+/// ACTIVITY `op` values (unified lifecycle + per-activity payloads).
+pub const ACT_PROPOSE: u8 = 1;
+pub const ACT_JOIN: u8 = 2;
+pub const ACT_CANCEL: u8 = 3;
+pub const ACT_STATE: u8 = 4;
+pub const ACT_INPUT: u8 = 5;
 
 /// TOY_EVENT push impulse scale: wire `ix`/`iy` i8 components are velocity
 /// px/s divided by this scale; the receiver multiplies back.
@@ -145,6 +161,7 @@ mod tests {
         assert_eq!(msg_type::PEER_LEAVE, 0x12);
         assert_eq!(msg_type::REFUSED, 0x13);
         assert_eq!(msg_type::PONG, 0x14);
+        assert_eq!(msg_type::ACTIVITY, 0x15);
     }
 
     #[test]

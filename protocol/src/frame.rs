@@ -6,8 +6,8 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::types::{
-    msg_type, PeerInfo, SpatialRect, HEADER_SIZE, MAX_LAYOUT_MONITORS, MAX_ROOM_PEERS,
-    NICK_MAX_LEN, PROTOCOL_VERSION, ROOM_CODE_LEN,
+    msg_type, PeerInfo, SpatialRect, HEADER_SIZE, MAX_ACTIVITY_DATA_LEN, MAX_LAYOUT_MONITORS,
+    MAX_ROOM_PEERS, NICK_MAX_LEN, PROTOCOL_VERSION, ROOM_CODE_LEN,
 };
 
 /// Errors produced while decoding (or encoding) a frame.
@@ -33,6 +33,8 @@ pub enum ProtocolError {
     InvalidLayout,
     /// Socket address payload has an unknown address family tag (expected 4 or 6).
     InvalidAddressType(u8),
+    /// ACTIVITY payload exceeds `MAX_ACTIVITY_DATA_LEN`.
+    ActivityDataTooLong { len: usize },
     /// AEAD sealing failed (contract violation; unreachable with a valid key).
     Aead,
 }
@@ -52,6 +54,9 @@ impl fmt::Display for ProtocolError {
             Self::PeerOverflow => write!(f, "roster exceeds room peer limit"),
             Self::InvalidLayout => write!(f, "invalid monitor layout payload"),
             Self::InvalidAddressType(t) => write!(f, "invalid socket address type {t}"),
+            Self::ActivityDataTooLong { len } => {
+                write!(f, "activity data too long: {len} bytes")
+            }
             Self::Aead => write!(f, "AEAD sealing failed"),
         }
     }
@@ -185,6 +190,15 @@ pub enum Frame {
         ping_id: u32,
         direct: u8,
     },
+    /// Room activity lifecycle / state / input frame (`kind` = `ACTIVITY_*`,
+    /// `op` = `ACT_*`, `match_id`, and up to `MAX_ACTIVITY_DATA_LEN` bytes of
+    /// activity-specific payload).
+    Activity {
+        kind: u8,
+        op: u8,
+        match_id: u16,
+        data: Vec<u8>,
+    },
     /// Room roster snapshot.
     Joined { peers: Vec<PeerInfo> },
     /// Peer joined the room.
@@ -215,6 +229,7 @@ impl Frame {
             Self::P2pCandidate { .. } => msg_type::P2P_CANDIDATE,
             Self::Ping { .. } => msg_type::PING,
             Self::Pong { .. } => msg_type::PONG,
+            Self::Activity { .. } => msg_type::ACTIVITY,
             Self::Joined { .. } => msg_type::JOINED,
             Self::PeerJoin { .. } => msg_type::PEER_JOIN,
             Self::PeerLeave { .. } => msg_type::PEER_LEAVE,
@@ -338,6 +353,21 @@ impl Frame {
                 out.extend_from_slice(&target_session.to_le_bytes());
                 out.extend_from_slice(&ping_id.to_le_bytes());
                 out.push(*direct);
+            }
+            Self::Activity {
+                kind,
+                op,
+                match_id,
+                data,
+            } => {
+                if data.len() > MAX_ACTIVITY_DATA_LEN {
+                    return Err(ProtocolError::ActivityDataTooLong { len: data.len() });
+                }
+                out.push(*kind);
+                out.push(*op);
+                out.extend_from_slice(&match_id.to_le_bytes());
+                out.push(data.len() as u8);
+                out.extend_from_slice(data);
             }
             Self::Joined { peers } => {
                 if peers.len() > MAX_ROOM_PEERS {
@@ -506,6 +536,23 @@ impl Frame {
                 };
                 reader.finish()?;
                 Ok(frame)
+            }
+            msg_type::ACTIVITY => {
+                let kind = reader.u8()?;
+                let op = reader.u8()?;
+                let match_id = reader.u16()?;
+                let len = reader.u8()? as usize;
+                if len > MAX_ACTIVITY_DATA_LEN {
+                    return Err(ProtocolError::ActivityDataTooLong { len });
+                }
+                let data = reader.take(len)?.to_vec();
+                reader.finish()?;
+                Ok(Self::Activity {
+                    kind,
+                    op,
+                    match_id,
+                    data,
+                })
             }
             msg_type::JOINED => {
                 let count = reader.u8()?;
@@ -870,6 +917,50 @@ mod tests {
             2,
             28,
             29,
+        );
+        round_trip(
+            Frame::Activity {
+                kind: crate::types::ACTIVITY_PING_PONG,
+                op: crate::types::ACT_STATE,
+                match_id: 42,
+                data: vec![1, 2, 3, 4, 5],
+            },
+            1,
+            29,
+            30,
+        );
+        // Oversized activity payload must fail both encode and decode.
+        let mut oversized_out = Vec::new();
+        assert_eq!(
+            Frame::Activity {
+                kind: crate::types::ACTIVITY_PING_PONG,
+                op: crate::types::ACT_STATE,
+                match_id: 1,
+                data: vec![0u8; MAX_ACTIVITY_DATA_LEN + 1],
+            }
+            .encode_payload(&mut oversized_out),
+            Err(ProtocolError::ActivityDataTooLong {
+                len: MAX_ACTIVITY_DATA_LEN + 1
+            })
+        );
+        assert_eq!(
+            Frame::decode(
+                msg_type::ACTIVITY,
+                &[1, 4, 1, 0, (MAX_ACTIVITY_DATA_LEN + 1) as u8]
+            ),
+            Err(ProtocolError::ActivityDataTooLong {
+                len: MAX_ACTIVITY_DATA_LEN + 1
+            })
+        );
+        // Truncated ACTIVITY fails decode.
+        assert_eq!(
+            Frame::decode(msg_type::ACTIVITY, &[1, 4, 1, 0, 5, 9, 9]),
+            Err(ProtocolError::TruncatedPayload)
+        );
+        // Trailing byte after ACTIVITY payload fails decode.
+        assert_eq!(
+            Frame::decode(msg_type::ACTIVITY, &[1, 4, 1, 0, 2, 9, 9, 0xFF]),
+            Err(ProtocolError::TrailingBytes(1))
         );
         // Invalid address family tag must fail cleanly.
         assert_eq!(

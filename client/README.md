@@ -193,6 +193,10 @@ telemetry is compiled out of release builds.
 - `src/win/input.rs` — zero-hook cursor/button polling (`GetCursorPos` +
   `GetAsyncKeyState`) plus idle detection for AFK (`GetLastInputInfo` +
   `GetTickCount64`, mod-2^32 tick-wrap safe); WinAPI isolated here.
+- `src/activity.rs` — pure room "Activities" ("Дела") framework (`Idle ->
+  Lobby (dwell-to-join) -> Active -> Results/Rematch -> Cleanup`) and
+  authoritative Ping-Pong mini-game (normalized 16:9 court, virtual rail
+  paddles without `ClipCursor`, host fixed-step physics, guest prediction).
 - `src/afk.rs` — pure AFK state machine: 60 s threshold on the idle ms,
   edge-only transitions (Slept/Woke), unit-tested boundaries.
 - `src/game.rs` — pure game / cursor-capture state machine (issue 012):

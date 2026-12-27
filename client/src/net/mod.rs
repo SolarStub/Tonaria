@@ -97,6 +97,15 @@ pub enum NetEvent {
         rtt_ms: Option<u32>,
         loss_pct: Option<f32>,
     },
+    /// Room activity lifecycle / state / input event (todo 008 + 007).
+    PeerActivity {
+        session: u16,
+        kind: u8,
+        op: u8,
+        match_id: u16,
+        data: Vec<u8>,
+        seq: u16,
+    },
     /// Join refused (fatal for this session).
     Refused { reason: u8 },
 }
@@ -144,6 +153,14 @@ pub enum NetCommand {
         rel_y: i16,
         vx: i16,
         vy: i16,
+    },
+    /// Send a room activity frame (`reliable` = duplicate ~300 ms later).
+    Activity {
+        kind: u8,
+        op: u8,
+        match_id: u16,
+        data: Vec<u8>,
+        reliable: bool,
     },
     /// Sleep/resume resync (PROTOCOL.md "Reliability"): re-send the
     /// original HELLO so the relay replaces the member and reissues the
